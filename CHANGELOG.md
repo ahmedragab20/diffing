@@ -1,3 +1,9 @@
+## 0.21.13
+
+### Patch Changes
+
+- ab420aa: Harden local diff, GitHub PR, and UI stability
+
 ## 0.21.12
 
 ### Patch Changes
