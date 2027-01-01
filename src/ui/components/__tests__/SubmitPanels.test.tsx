@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
-import { describe, it, expect, vi, beforeEach } from 'vitest'
-import { render, screen, waitFor } from '@testing-library/react'
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
+import { act, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { SUBMIT_PANEL_SIZE_KEY, SUBMIT_PANEL_WIDTH_KEY } from '../../hooks/useSubmitPanelSize'
@@ -32,9 +32,12 @@ vi.mock('../../hooks/useHaptics', () => ({
 
 const mockUiStateGet = vi.fn()
 const mockUiStateSet = vi.fn()
+const mockUiStateRemove = vi.fn()
 vi.mock('../../utils/uiState', () => ({
   getUiStateItem: (...args: any[]) => mockUiStateGet(...args),
   setUiStateItem: (...args: any[]) => mockUiStateSet(...args),
+  removeUiStateItem: (...args: any[]) => mockUiStateRemove(...args),
+  registerUiStateBeforeFlush: () => () => {},
 }))
 
 vi.mock('@base-ui-components/react/popover', () => ({
@@ -50,21 +53,30 @@ vi.mock('@base-ui-components/react/popover', () => ({
   },
 }))
 
-const { mockSubmitReview } = vi.hoisted(() => ({ mockSubmitReview: vi.fn() }))
+const { mockSubmitReview, mockSubmitReset } = vi.hoisted(() => ({
+  mockSubmitReview: vi.fn(),
+  mockSubmitReset: vi.fn(),
+}))
 
 // SubmitToGitHubPopover needs useSubmitPrReview
 vi.mock('../../hooks/usePrSession', () => ({
-  useSubmitPrReview: () => ({ mutateAsync: mockSubmitReview, isPending: false, error: null }),
+  useSubmitPrReview: () => ({ mutateAsync: mockSubmitReview, reset: mockSubmitReset, isPending: false, error: null }),
 }))
 
 // MarkdownField uses a tabs pattern that may not render well in JSDOM
 vi.mock('../MarkdownField', () => ({
-  MarkdownField: ({ value, onChange, placeholder, ariaLabel }: any) => (
+  MarkdownField: ({ value, onChange, placeholder, ariaLabel, onSubmitShortcut }: any) => (
     <textarea
       aria-label={ariaLabel}
       placeholder={placeholder}
       value={value}
       onChange={(e) => onChange(e.target.value)}
+      onKeyDown={(e) => {
+        if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) {
+          e.preventDefault()
+          onSubmitShortcut?.()
+        }
+      }}
       data-testid="markdown-field"
     />
   ),
@@ -147,9 +159,16 @@ function renderGitHub(open = true, comments: any[] = [], onSubmitted?: (result: 
 beforeEach(() => {
   mockUiStateGet.mockReset()
   mockUiStateSet.mockReset()
+  mockUiStateRemove.mockReset()
   mockUiStateGet.mockReturnValue(null)
   mockSubmitReview.mockReset()
+  mockSubmitReset.mockReset()
   mockSubmitReview.mockResolvedValue({ ok: true, reviewId: 9, reviewUrl: 'https://github.test/review/9', authSource: 'gh' })
+})
+
+afterEach(() => {
+  vi.useRealTimers()
+  vi.unstubAllGlobals()
 })
 
 describe('SendReviewPopover', () => {
@@ -219,8 +238,125 @@ describe('SendReviewPopover', () => {
 
     await user.click(screen.getByRole('button', { name: 'Send anyway' }))
     await waitFor(() =>
-      expect(onSend).toHaveBeenCalledWith('approved', '', 'standard', true),
+      expect(onSend).toHaveBeenCalledWith('approved', '', 'standard', false),
     )
+  })
+
+  it('passes force=true only from the explicit secret-findings Send anyway button', async () => {
+    const user = userEvent.setup()
+    const secretErr = Object.assign(new Error('Secrets detected'), {
+      kind: 'secrets',
+      findings: [{ rule: 'aws-key', snippet: 'AKIA…', source: 'comment' }],
+    })
+    const onSend = vi.fn()
+      .mockRejectedValueOnce(secretErr)
+      .mockResolvedValueOnce(undefined)
+    renderSend(true, {
+      totalFileCount: 2,
+      viewedFileCount: 0,
+      requireViewAllBeforeSend: true,
+      onSend,
+    })
+
+    await user.click(screen.getByRole('radio', { name: /Approve/ }))
+    await user.click(screen.getByRole('button', { name: /^Send review$/ }))
+    await user.click(screen.getByRole('button', { name: 'Send anyway' }))
+
+    expect(await screen.findByText(/possible secret detected/i)).toBeInTheDocument()
+    expect(onSend).toHaveBeenNthCalledWith(1, 'approved', '', 'standard', false)
+
+    await user.click(screen.getByRole('button', { name: 'Send anyway' }))
+    await waitFor(() =>
+      expect(onSend).toHaveBeenNthCalledWith(2, 'approved', '', 'standard', true),
+    )
+  })
+
+  it('keeps SendReviewItem open with inline error when onEditComment rejects and syncs draft when not editing', async () => {
+    const user = userEvent.setup()
+    const onEditComment = vi.fn().mockRejectedValue(new Error('edit failed'))
+    const comment = {
+      id: 'c1',
+      filePath: 'src/a.ts',
+      side: 'additions' as const,
+      lineNumber: 3,
+      lineContent: 'const a = 1',
+      body: 'original body',
+      status: 'open' as const,
+      createdAt: 1,
+      replies: [],
+    }
+    const { rerender } = renderSend(true, { comments: [comment], onEditComment })
+
+    await user.click(screen.getByTitle('Edit comment'))
+    const box = screen.getByDisplayValue('original body')
+    await user.clear(box)
+    await user.type(box, 'updated body')
+    await user.click(screen.getByTitle('Save edit'))
+
+    expect(await screen.findByRole('alert')).toHaveTextContent('edit failed')
+    expect(screen.getByDisplayValue('updated body')).toBeInTheDocument()
+
+    await user.click(screen.getByTitle('Cancel edit'))
+    rerender(
+      <SendReviewPopover
+        comments={[{ ...comment, body: 'synced from server' }]}
+        totalFileCount={0}
+        viewedFileCount={0}
+        requireViewAllBeforeSend={false}
+        onEditComment={onEditComment}
+        onDeleteComment={noop as any}
+        onSend={noop as any}
+        sending={false}
+        agentWaiting={false}
+      />,
+    )
+    await user.click(screen.getByTitle('Edit comment'))
+    expect(screen.getByDisplayValue('synced from server')).toBeInTheDocument()
+  })
+
+  it('prevents double-submit on rapid Cmd+Enter shortcuts and clears persisted general draft on send', async () => {
+    const user = userEvent.setup()
+    let resolveSend!: () => void
+    const onSend = vi.fn(() => new Promise<void>((resolve) => { resolveSend = resolve }))
+    renderSend(true, { onSend })
+
+    await user.click(screen.getByRole('radio', { name: /Approve/ }))
+    const note = screen.getByLabelText('Overall review comment')
+    await user.type(note, 'Looks solid overall')
+    fireEvent.keyDown(note, { key: 'Enter', metaKey: true })
+    fireEvent.keyDown(note, { key: 'Enter', metaKey: true })
+
+    expect(onSend).toHaveBeenCalledTimes(1)
+    expect(onSend).toHaveBeenCalledWith('approved', 'Looks solid overall', 'standard', false)
+    resolveSend()
+    await waitFor(() => expect(mockUiStateRemove).toHaveBeenCalled())
+    expect(note).toHaveValue('')
+  })
+
+  it('stops Escape propagation when canceling inline item edit', async () => {
+    const user = userEvent.setup()
+    const comment = {
+      id: 'c1',
+      filePath: 'src/a.ts',
+      side: 'additions' as const,
+      lineNumber: 3,
+      lineContent: 'const a = 1',
+      body: 'original body',
+      status: 'open' as const,
+      createdAt: 1,
+      replies: [],
+    }
+    renderSend(true, { comments: [comment] })
+    await user.click(screen.getByTitle('Edit comment'))
+    const box = screen.getByDisplayValue('original body')
+    const event = new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true })
+    const stopImmediate = vi.spyOn(event, 'stopImmediatePropagation')
+    act(() => {
+      box.dispatchEvent(event)
+    })
+    expect(event.defaultPrevented).toBe(true)
+    expect(stopImmediate).toHaveBeenCalled()
+    expect(screen.getByText('original body')).toBeInTheDocument()
   })
 })
 
@@ -380,5 +516,140 @@ describe('SubmitToGitHubPopover', () => {
     await user.click(screen.getByRole('radio', { name: /^ApproveThe PR is good/i }))
     await user.click(screen.getByRole('button', { name: 'Submit review' }))
     expect(onSubmitted).toHaveBeenCalledWith(expect.objectContaining({ reviewId: 9, authSource: 'gh' }))
+  })
+
+  it('keeps draft and popover state when failedComments > 0 or dryRun is true', async () => {
+    const user = userEvent.setup()
+    const onSubmitted = vi.fn()
+    mockSubmitReview.mockResolvedValueOnce({
+      ok: true,
+      reviewId: 11,
+      authSource: 'gh',
+      failedComments: 2,
+    })
+    renderGitHub(true, [], onSubmitted)
+    await user.click(screen.getByRole('radio', { name: /^ApproveThe PR is good/i }))
+    const note = screen.getByLabelText('Overall PR review comment')
+    await user.type(note, 'Keep this draft')
+    await user.click(screen.getByRole('button', { name: 'Submit review' }))
+
+    expect(await screen.findByRole('alert')).toHaveTextContent('2 inline comments failed to publish')
+    expect(note).toHaveValue('Keep this draft')
+    expect(onSubmitted).toHaveBeenCalledTimes(1)
+
+    mockSubmitReview.mockResolvedValueOnce({
+      ok: true,
+      authSource: 'gh',
+      dryRun: true,
+    })
+    await user.click(screen.getByRole('button', { name: 'Submit review' }))
+    await waitFor(() => expect(onSubmitted).toHaveBeenCalledTimes(2))
+    expect(note).toHaveValue('Keep this draft')
+  })
+
+  it('flushes dirty review draft on pagehide with keepalive', async () => {
+    const fetchMock = vi.fn().mockResolvedValue({ ok: true })
+    vi.stubGlobal('fetch', fetchMock)
+    const user = userEvent.setup()
+    render(
+      <Wrapper>
+        <SubmitToGitHubPopover
+          open
+          session={{ submittedAt: null } as any}
+          comments={[]}
+          onEditComment={noop as any}
+          onDeleteComment={noop as any}
+        />
+      </Wrapper>,
+    )
+    await user.type(screen.getByLabelText('Overall PR review comment'), 'Saved before unload')
+
+    window.dispatchEvent(new Event('pagehide'))
+    expect(fetchMock).toHaveBeenCalledWith(
+      '/api/gh/pr-session/review-draft',
+      expect.objectContaining({
+        method: 'PUT',
+        keepalive: true,
+        body: JSON.stringify({ body: 'Saved before unload', decision: null }),
+      }),
+    )
+    vi.unstubAllGlobals()
+  })
+
+  it('resets mutation state on edits, guards Cmd+Enter double-submit, and aborts pending draft PUT before submit', async () => {
+    let aborted = false
+    const fetchMock = vi.fn((_url: string, init?: RequestInit) => {
+      init?.signal?.addEventListener('abort', () => { aborted = true })
+      return new Promise(() => {})
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    let resolveSubmit!: (val: any) => void
+    mockSubmitReview.mockImplementationOnce(() => new Promise((resolve) => { resolveSubmit = resolve }))
+
+    render(
+      <Wrapper>
+        <SubmitToGitHubPopover
+          open
+          session={{ submittedAt: null } as any}
+          comments={[]}
+          onEditComment={noop as any}
+          onDeleteComment={noop as any}
+        />
+      </Wrapper>,
+    )
+    await userEvent.click(screen.getByRole('radio', { name: /^ApproveThe PR is good/i }))
+    expect(mockSubmitReset).toHaveBeenCalled()
+
+    const note = screen.getByLabelText('Overall PR review comment')
+    fireEvent.change(note, { target: { value: 'Draft in flight' } })
+    await new Promise((r) => setTimeout(r, 450))
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+
+    fireEvent.keyDown(note, { key: 'Enter', metaKey: true })
+    fireEvent.keyDown(note, { key: 'Enter', metaKey: true })
+    expect(aborted).toBe(true)
+    expect(mockSubmitReview).toHaveBeenCalledTimes(1)
+
+    resolveSubmit({ ok: true, reviewId: 42, authSource: 'gh' })
+    await waitFor(() => expect(note).toHaveValue(''))
+  })
+
+  it('surfaces rejected onDeleteComment errors in both SendReviewPanel and SubmitToGitHubPopover', async () => {
+    const user = userEvent.setup()
+    const comment = {
+      id: 'del-1',
+      filePath: 'src/a.ts',
+      side: 'additions' as const,
+      lineNumber: 3,
+      lineContent: 'const a = 1',
+      body: 'Delete me',
+      status: 'open' as const,
+      createdAt: 1,
+      replies: [],
+    }
+    const failingDelete = vi.fn().mockRejectedValue(new Error('delete boom'))
+
+    const sendRender = renderSend(true, {
+      comments: [comment],
+      onDeleteComment: failingDelete,
+    })
+    await user.click(screen.getByTitle('Remove from review'))
+    expect(await screen.findByRole('alert')).toHaveTextContent('delete boom')
+    sendRender.unmount()
+
+    render(
+      <Wrapper>
+        <SubmitToGitHubPopover
+          open
+          session={{ submittedAt: null } as any}
+          comments={[comment]}
+          onEditComment={noop as any}
+          onDeleteComment={failingDelete}
+        />
+      </Wrapper>,
+    )
+    await user.click(screen.getByTitle('Remove from review'))
+    expect(await screen.findByRole('alert')).toHaveTextContent('delete boom')
+    expect(failingDelete).toHaveBeenCalledTimes(2)
   })
 })

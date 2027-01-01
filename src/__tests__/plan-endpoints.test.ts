@@ -34,6 +34,7 @@ class MockCommentStore implements CommentStore {
   async getAll() { return [] }
   async add(c: any) { return c }
   async update() { return null }
+  async updateAnchors() { return { updated: 0, skipped: 0 } }
   async remove() { return false }
   async addReply() { return null }
   async removeReply() { return null }

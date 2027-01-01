@@ -474,4 +474,34 @@ describe('shared diff review keymaps', () => {
     expect(actions.onAskAboutActiveFile).not.toHaveBeenCalled()
     expect(actions.onAddSelectionToAsk).not.toHaveBeenCalled()
   })
+
+  it('bails out of global shortcuts while an open non-modal popover is mounted', () => {
+    const actions = makeActions()
+    render(
+      <Harness actions={actions}>
+        <div className="ui-popover" data-open="" />
+      </Harness>,
+    )
+
+    fireEvent.keyDown(window, { key: 'j' })
+    fireEvent.keyDown(window, { key: 'J' })
+    fireEvent.keyDown(window, { key: 'Enter', metaKey: true })
+
+    expect(window.scrollBy).not.toHaveBeenCalled()
+    expect(actions.onNavigateFile).not.toHaveBeenCalled()
+    expect(actions.onOpenSendReview).not.toHaveBeenCalled()
+  })
+
+  it('preserves chord keyBuffer when actions identity changes mid-sequence', () => {
+    const first = makeActions()
+    const second = makeActions()
+    const { rerender } = render(<Harness actions={first} />)
+
+    fireEvent.keyDown(window, { key: 'g' })
+    rerender(<Harness actions={second} />)
+    fireEvent.keyDown(window, { key: 't' })
+
+    expect(first.onOpenTheme).not.toHaveBeenCalled()
+    expect(second.onOpenTheme).toHaveBeenCalledOnce()
+  })
 })

@@ -8,15 +8,22 @@ vi.mock('../../hooks/useHaptics', () => ({
   useFeedback: () => ({ haptic: vi.fn(), sound: vi.fn() }),
 }))
 
+const { mockSettings } = vi.hoisted(() => ({
+  mockSettings: { savedReplies: [] as Array<{ id: string; title: string; body: string }> },
+}))
 const { mockUpdateSettings } = vi.hoisted(() => ({ mockUpdateSettings: vi.fn() }))
 vi.mock('../../hooks/useSettings', () => ({
-  useSettings: () => ({ settings: { savedReplies: [] }, updateSettings: mockUpdateSettings }),
+  useSettings: () => ({ settings: mockSettings, updateSettings: mockUpdateSettings }),
 }))
 
+const { mockSetDraft, mockClearDraft } = vi.hoisted(() => ({
+  mockSetDraft: vi.fn(),
+  mockClearDraft: vi.fn(),
+}))
 vi.mock('../../drafts', () => ({
   getDraft: () => null,
-  setDraft: vi.fn(),
-  clearDraft: vi.fn(),
+  setDraft: mockSetDraft,
+  clearDraft: mockClearDraft,
 }))
 
 vi.mock('../Markdown', () => ({
@@ -32,6 +39,10 @@ import { CommentForm } from '../CommentForm'
 const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } })
 
 beforeEach(() => {
+  mockSettings.savedReplies = []
+  mockSetDraft.mockReset()
+  mockClearDraft.mockReset()
+  mockUpdateSettings.mockReset()
   vi.stubGlobal(
     'fetch',
     vi.fn().mockResolvedValue({
@@ -121,7 +132,7 @@ describe('CommentForm — @-mention dropdown offset parent', () => {
 		expect(onAddToAsk).toHaveBeenCalledWith({ filePath: 'src/device.ts', side: 'additions', startLine: 14, endLine: 16, selectedText: 'one\ntwo\nthree' })
 		expect(onSubmit).not.toHaveBeenCalled()
 	})
-  it('renders the dropdown in a positioning wrapper that excludes the suggest-row', async () => {
+  it('portals the @-mention dropdown to document.body outside .comment-form-editor with listbox ARIA wiring', async () => {
     const user = userEvent.setup()
     render(
       <QueryClientProvider client={queryClient}>
@@ -134,30 +145,72 @@ describe('CommentForm — @-mention dropdown offset parent', () => {
       </QueryClientProvider>,
     )
 
-    // The suggest-row (Saved replies / Save template / Suggest change) is always
-    // present; its height mutates as the user types, which is what used to shove
-    // the dropdown around before the fix.
-    const suggestRow = document.querySelector('.comment-form-suggest-row')
-    expect(suggestRow).not.toBeNull()
+    const editor = document.querySelector('.comment-form-editor') as HTMLElement
+    expect(editor).not.toBeNull()
 
     // Type "@a" to open the file-mention dropdown.
     const textarea = screen.getByLabelText('Comment body') as HTMLTextAreaElement
     await user.type(textarea, '@a')
 
-    // Dropdown renders with at least one option.
+    // Dropdown renders portaled to document.body so overflow: hidden cannot clip it.
     const dropdown = (await screen
       .findByRole('listbox', { name: 'File suggestions' })
       .then((lb) => lb.closest('.mention-dropdown') as HTMLElement))!
     expect(dropdown).not.toBeNull()
+    expect(dropdown.parentElement).toBe(document.body)
+    expect(editor.contains(dropdown)).toBe(false)
+    expect(dropdown.style.position).toBe('fixed')
     expect(dropdown.querySelectorAll('[role="option"]').length).toBeGreaterThan(0)
+    expect(textarea).toHaveAttribute('aria-controls', dropdown.id)
+    expect(textarea).toHaveAttribute('aria-expanded', 'true')
+    expect(textarea).toHaveAttribute('aria-activedescendant', `${dropdown.id}-option-0`)
+  })
 
-    // The dropdown's DOM parent must be the dedicated positioning wrapper that
-    // holds ONLY the textarea + dropdown — NOT the suggest-row. CSS owns the
-    // positioning; this test owns the structural contract.
-    const offsetWrapper = dropdown.parentElement as HTMLElement
-    expect(offsetWrapper.classList.contains('comment-form-editor')).toBe(true)
-    expect(offsetWrapper.contains(suggestRow)).toBe(false)
-    expect(offsetWrapper.querySelector('textarea')).not.toBeNull()
+  it('stops Escape propagation when closing the @-mention dropdown without canceling the form', async () => {
+    const user = userEvent.setup()
+    const onCancel = vi.fn()
+    const parentKeyDown = vi.fn()
+    render(
+      <div onKeyDown={parentKeyDown}>
+        <QueryClientProvider client={queryClient}>
+          <CommentForm showSeverity={false} onSubmit={vi.fn()} onCancel={onCancel} />
+        </QueryClientProvider>
+      </div>,
+    )
+
+    const textarea = screen.getByLabelText('Comment body')
+    await user.type(textarea, '@a')
+    await screen.findByRole('listbox', { name: 'File suggestions' })
+
+    parentKeyDown.mockClear()
+    const event = new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true })
+    const stopImmediate = vi.spyOn(event, 'stopImmediatePropagation')
+    textarea.dispatchEvent(event)
+
+    expect(event.defaultPrevented).toBe(true)
+    expect(stopImmediate).toHaveBeenCalled()
+    expect(parentKeyDown).not.toHaveBeenCalled()
+    expect(onCancel).not.toHaveBeenCalled()
+  })
+
+  it('renders Saved replies inside a portaled popover and closes it on Escape without canceling', async () => {
+    mockSettings.savedReplies = [{ id: 'r1', title: 'Ask for test', body: 'Please add a test.' }]
+    const user = userEvent.setup()
+    const onCancel = vi.fn()
+    render(
+      <QueryClientProvider client={queryClient}>
+        <CommentForm showSeverity={false} onSubmit={vi.fn()} onCancel={onCancel} />
+      </QueryClientProvider>,
+    )
+
+    const form = screen.getByRole('form', { name: 'Comment form' })
+    await user.click(screen.getByRole('button', { name: 'Saved replies' }))
+    const list = await screen.findByRole('listbox', { name: 'Saved replies' })
+    expect(form.contains(list)).toBe(false)
+
+    fireEvent.keyDown(list, { key: 'Escape' })
+    expect(onCancel).not.toHaveBeenCalled()
+    expect(screen.queryByRole('listbox', { name: 'Saved replies' })).not.toBeInTheDocument()
   })
 
   it('uses the design-system input dialog when saving a reply template', async () => {
@@ -186,5 +239,89 @@ describe('CommentForm — @-mention dropdown offset parent', () => {
         }),
       ],
     })
+  })
+
+  it('strips exactly one trailing newline and normalizes CRLF in insertSuggestion', async () => {
+    const user = userEvent.setup()
+    const { rerender } = render(
+      <QueryClientProvider client={queryClient}>
+        <CommentForm
+          lineContent={'  - item\n'}
+          showSeverity={false}
+          onSubmit={vi.fn()}
+          onCancel={vi.fn()}
+        />
+      </QueryClientProvider>,
+    )
+
+    await user.click(screen.getByRole('button', { name: 'Suggest change' }))
+    expect(screen.getByLabelText('Comment body')).toHaveValue(
+      '```suggestion\n  - item\n```\n',
+    )
+
+    await user.clear(screen.getByLabelText('Comment body'))
+    rerender(
+      <QueryClientProvider client={queryClient}>
+        <CommentForm
+          lineContent={'line 1\r\nline 2\r\n'}
+          showSeverity={false}
+          onSubmit={vi.fn()}
+          onCancel={vi.fn()}
+        />
+      </QueryClientProvider>,
+    )
+    await user.click(screen.getByRole('button', { name: 'Suggest change' }))
+    expect(screen.getByLabelText('Comment body')).toHaveValue(
+      '```suggestion\nline 1\nline 2\n```\n',
+    )
+  })
+
+  it('preserves exact leading indentation and +/- characters in insertSuggestion', async () => {
+    const user = userEvent.setup()
+    render(
+      <QueryClientProvider client={queryClient}>
+        <CommentForm
+          lineContent={'  +value\n-flag\n\tindented'}
+          showSeverity={false}
+          onSubmit={vi.fn()}
+          onCancel={vi.fn()}
+        />
+      </QueryClientProvider>,
+    )
+
+    await user.click(screen.getByRole('button', { name: 'Suggest change' }))
+    expect(screen.getByLabelText('Comment body')).toHaveValue(
+      '```suggestion\n  +value\n-flag\n\tindented\n```\n',
+    )
+  })
+
+  it('does not write untouched initialBody to draft storage and clears draft on Cancel and Escape', async () => {
+    const user = userEvent.setup()
+    const onCancel = vi.fn()
+    render(
+      <QueryClientProvider client={queryClient}>
+        <CommentForm
+          draftKey="edit:c1"
+          initialBody="existing text"
+          showSeverity={false}
+          onSubmit={vi.fn()}
+          onCancel={onCancel}
+        />
+      </QueryClientProvider>,
+    )
+
+    expect(mockSetDraft).not.toHaveBeenCalled()
+    const textarea = screen.getByLabelText('Comment body')
+    await user.type(textarea, '!')
+    expect(mockSetDraft).toHaveBeenCalledWith('existing text!', 'edit:c1')
+
+    await user.click(screen.getByRole('button', { name: 'Cancel' }))
+    expect(mockClearDraft).toHaveBeenCalledWith('edit:c1')
+    expect(onCancel).toHaveBeenCalledTimes(1)
+
+    mockClearDraft.mockReset()
+    fireEvent.keyDown(textarea, { key: 'Escape' })
+    expect(mockClearDraft).toHaveBeenCalledWith('edit:c1')
+    expect(onCancel).toHaveBeenCalledTimes(2)
   })
 })

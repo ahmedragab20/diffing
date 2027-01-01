@@ -1,6 +1,10 @@
 /** Encode literal paths using Git's byte-oriented C quoting. */
 export function quoteGitPath(path: string): string {
-  if (!/[\s"\\\x00-\x1f\x7f-\uffff]/.test(path)) return path
+  // Match Git's default `core.quotePath`: leave ordinary ASCII spaces unquoted
+  // so `diff --git a/old name b/new name` matches real git output while still
+  // C-quoting quotes, backslashes, control chars (incl. tabs/CR/LF), non-ASCII,
+  // and ambiguous literal " b/" sequences.
+  if (!/["\\\x00-\x1f\x7f-\uffff]/.test(path) && !path.includes(' b/')) return path
   return '"' + [...Buffer.from(path, 'utf8')].map((byte) => {
     if (byte === 34) return '\\"'
     if (byte === 92) return '\\\\'

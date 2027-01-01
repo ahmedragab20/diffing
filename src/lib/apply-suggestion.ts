@@ -31,6 +31,51 @@ export function extractSuggestionBlock(body: string): string | null {
   return match[1]
 }
 
+function splitContentLines(content: string): {
+  lines: string[]
+  eol: '\r\n' | '\n'
+  hasTrailingNewline: boolean
+} {
+  if (content === '') {
+    return { lines: [], eol: '\n', hasTrailingNewline: false }
+  }
+  const eol: '\r\n' | '\n' = content.includes('\r\n') ? '\r\n' : '\n'
+  const hasTrailingNewline = content.endsWith('\n') || content.endsWith('\r\n')
+  const raw = content.split(/\r?\n/)
+  const lines = hasTrailingNewline ? raw.slice(0, -1) : raw
+  return { lines, eol, hasTrailingNewline }
+}
+
+function resolveRange(
+  lineNumber: number,
+  startLineNumber: number | undefined,
+  lineCount: number,
+): { start: number; end: number } | null {
+  const end = lineNumber
+  const start =
+    startLineNumber && startLineNumber > 0 && startLineNumber < end
+      ? startLineNumber
+      : end
+  if (start < 1 || end < 1 || end > lineCount) return null
+  return { start, end }
+}
+
+/**
+ * Extract the 1-based inclusive target line span from file content using the
+ * same line-splitting rules as {@link applySuggestionToContent}. Returns null
+ * when the range is out of bounds.
+ */
+export function extractTargetLines(
+  content: string,
+  lineNumber: number,
+  startLineNumber?: number,
+): string | null {
+  const { lines, eol } = splitContentLines(content)
+  const range = resolveRange(lineNumber, startLineNumber, lines.length)
+  if (!range) return null
+  return lines.slice(range.start - 1, range.end).join(eol)
+}
+
 /**
  * Apply a suggestion fence to file content.
  *
@@ -49,35 +94,29 @@ export function applySuggestionToContent(input: ApplySuggestionInput): ApplySugg
     return { ok: false, error: 'No suggestion block found in comment body' }
   }
 
-  // Preserve the file's dominant line ending when re-joining.
-  const useCrlf = input.content.includes('\r\n')
-  const lines = input.content.split(/\r?\n/)
-
-  const end = input.lineNumber
-  const start =
-    input.startLineNumber && input.startLineNumber > 0 && input.startLineNumber < end
-      ? input.startLineNumber
-      : end
-
-  if (start < 1 || end < 1) {
-    return { ok: false, error: 'Comment line number out of range' }
-  }
-  if (end > lines.length) {
+  const { lines, eol, hasTrailingNewline } = splitContentLines(input.content)
+  const range = resolveRange(input.lineNumber, input.startLineNumber, lines.length)
+  if (!range) {
     return { ok: false, error: 'Comment line number out of range' }
   }
 
-  const startIdx = start - 1
-  const deleteCount = end - start + 1
-  // Suggestion may intentionally end with a trailing newline (empty last
-  // segment from split) — drop a single trailing empty segment so we don't
-  // inject an extra blank line.
-  let suggestionLines = suggestion.split(/\r?\n/)
-  if (suggestionLines.length > 1 && suggestionLines[suggestionLines.length - 1] === '') {
-    suggestionLines = suggestionLines.slice(0, -1)
+  const startIdx = range.start - 1
+  const deleteCount = range.end - range.start + 1
+  // Empty suggestion deletes the targeted lines without inserting a blank line.
+  // Otherwise drop a single trailing empty segment from a fence-closing newline.
+  let suggestionLines: string[]
+  if (suggestion === '') {
+    suggestionLines = []
+  } else {
+    suggestionLines = suggestion.split(/\r?\n/)
+    if (suggestionLines.length > 1 && suggestionLines[suggestionLines.length - 1] === '') {
+      suggestionLines = suggestionLines.slice(0, -1)
+    }
   }
 
   const next = [...lines]
   next.splice(startIdx, deleteCount, ...suggestionLines)
-  const joined = next.join(useCrlf ? '\r\n' : '\n')
+  const joined =
+    next.length === 0 ? '' : next.join(eol) + (hasTrailingNewline ? eol : '')
   return { ok: true, content: joined, replacedLines: deleteCount }
 }

@@ -131,6 +131,8 @@ vi.mock('../hooks/useHaptics', () => ({
 vi.mock('../utils/uiState', () => ({
   getUiStateItem: () => null,
   setUiStateItem: vi.fn(),
+  removeUiStateItem: vi.fn(),
+  registerUiStateBeforeFlush: () => () => {},
 }))
 
 vi.mock('../router', () => ({

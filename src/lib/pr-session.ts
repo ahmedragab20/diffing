@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { join } from "node:path";
 import { readFile, writeFile, mkdir, rename, unlink } from "node:fs/promises";
 import { getProjectStorageDir } from "./git.js";
@@ -18,6 +19,10 @@ export interface PrExistingComment {
   line: number | null;
   /** First line of a multi-line GitHub review comment. */
   startLine?: number | null;
+  /** Original line anchor before later diff updates (null if unavailable). */
+  originalLine?: number | null;
+  /** Original start line of a multi-line comment before later diff updates. */
+  originalStartLine?: number | null;
   /** GitHub's "LEFT" (deletions) or "RIGHT" (additions) side, or null. */
   side: "LEFT" | "RIGHT" | null;
   startSide?: "LEFT" | "RIGHT" | null;
@@ -55,6 +60,8 @@ export interface PrExistingReply {
 /** A submitted GitHub review event and its overall (non-inline) comment. */
 export interface PrExistingReview {
   id: number;
+  /** GraphQL node id (required for addPullRequestReviewThread). */
+  nodeId?: string;
   author: { login: string; avatarUrl?: string } | null;
   body: string;
   state:
@@ -160,7 +167,11 @@ export interface PrSession {
   /** Merge-base SHA for the PR comparison. Used for old-file expansion. */
   mergeBaseSha?: string;
   /** Files-API completeness when the unified diff was synthesized. */
-  diffCompleteness?: { listedFiles: number; omittedPatches: number };
+  diffCompleteness?: {
+    listedFiles: number;
+    omittedPatches: number;
+    truncatedFiles?: number;
+  };
   title: string;
   url: string;
   author: PrAuthor | null;
@@ -195,6 +206,10 @@ export interface PrSession {
   headRepo?: string;
   issueComments?: PrIssueComment[];
   timelineEvents?: PrTimelineEvent[];
+  /** True when the timeline event cap truncated older events. */
+  timelineTruncated?: boolean;
+  /** True when GraphQL review-thread state (resolution/outdated) could not be fetched. */
+  threadStateUnavailable?: boolean;
   /** Epoch ms of the last successful GitHub conversation/metadata sync. */
   syncedAt?: number;
   /** Set after a successful submit; allows us to surface a no-op on double-click. */
@@ -214,6 +229,8 @@ export interface PrSession {
    * (a once-optimistic acknowledgement that the optimistic copy was wrong).
    */
   pendingOptimisticReplyIds?: number[];
+  /** Timestamps (epoch ms) for optimistic reply ids, used for 120s TTL eviction. */
+  pendingOptimisticReplyTimestamps?: Record<number, number>;
 }
 
 export type PrSessionIdentity = Pick<
@@ -222,9 +239,10 @@ export type PrSessionIdentity = Pick<
 > & { host?: string };
 
 export function prSessionIdentity(session: PrSessionIdentity): string {
+  const rawHost = session.host?.toLowerCase();
   const host =
-    session.host && session.host !== "github.com" ? session.host : "github.com";
-  return `${host}::${session.owner}::${session.repo}::${session.pullNumber}`;
+    rawHost && rawHost !== "github.com" ? rawHost : "github.com";
+  return `${host}::${session.owner.toLowerCase()}::${session.repo.toLowerCase()}::${session.pullNumber}`;
 }
 
 export function samePrIdentity(
@@ -287,9 +305,17 @@ export class FilePrSessionStore implements PrSessionStore {
 
   private async writeAtomic(path: string, session: PrSession): Promise<void> {
     await mkdir(this.dirPath, { recursive: true });
-    const tmp = `${path}.${process.pid}.${Date.now()}.tmp`;
-    await writeFile(tmp, JSON.stringify(session, null, 2), "utf-8");
-    await rename(tmp, path);
+    const tmp = join(
+      this.dirPath,
+      `.pr-session.${process.pid}.${randomUUID()}.tmp`,
+    );
+    try {
+      await writeFile(tmp, JSON.stringify(session, null, 2), "utf-8");
+      await rename(tmp, path);
+    } catch (error) {
+      await unlink(tmp).catch(() => undefined);
+      throw error;
+    }
   }
 
   private async save(session: PrSession): Promise<void> {

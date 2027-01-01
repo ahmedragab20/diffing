@@ -4,6 +4,16 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import type { ReactNode } from 'react'
 import { useViewed } from '../useViewed.js'
 
+const { liveHandlers } = vi.hoisted(() => ({ liveHandlers: new Map<string, Set<(data: string) => void>>() }))
+vi.mock('../../live', () => ({
+  subscribeLive: (event: string, callback: (data: string) => void) => {
+    const handlers = liveHandlers.get(event) ?? new Set<(data: string) => void>()
+    liveHandlers.set(event, handlers)
+    handlers.add(callback)
+    return () => handlers.delete(callback)
+  },
+}))
+
 const mockFetch = vi.fn()
 
 beforeEach(() => {
@@ -232,4 +242,20 @@ describe('useViewed', () => {
     expect(result.current.viewedFiles.has('src/already.ts')).toBe(true)
   })
 
+  it('invalidates viewed files on pr-session live events', async () => {
+    let calls = 0
+    mockFetch.mockImplementation(() => {
+      calls += 1
+      const list = calls === 1 ? ['src/old.ts'] : []
+      return Promise.resolve(new Response(JSON.stringify(list)))
+    })
+    const { result } = renderHook(() => useViewed(), { wrapper: createWrapper() })
+    await waitFor(() => expect(result.current.viewedFiles.has('src/old.ts')).toBe(true))
+
+    act(() => {
+      for (const handler of liveHandlers.get('pr-session') ?? []) handler('{}')
+    })
+
+    await waitFor(() => expect(result.current.viewedFiles.size).toBe(0))
+  })
 })

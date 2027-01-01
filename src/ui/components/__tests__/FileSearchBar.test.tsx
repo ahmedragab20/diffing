@@ -150,32 +150,18 @@ describe('FileSearchBar', () => {
     expect(input).toHaveFocus()
   })
 
-  it('scrolls the field back into view while typing (minimal, nearest scroll)', () => {
-    const { onQueryChange } = renderBar()
-    const input = screen.getByRole('textbox', { name: 'Find in file' })
-
-    // A match jump (Enter) left the field focused but scrolled off-screen.
-    const scrollSpy = vi.spyOn(input, 'scrollIntoView').mockImplementation(() => {})
-    fireEvent.change(input, { target: { value: 'foo' } })
-
-    expect(onQueryChange).toHaveBeenCalledWith('foo')
-    expect(scrollSpy).toHaveBeenCalledWith({ block: 'nearest', behavior: 'auto' })
-  })
-
-  it('re-scrolls the field into view on every keystroke, not just the first', () => {
+  it('does not scroll the field on query keystrokes (only on open or focusNonce bump)', () => {
     const { onQueryChange } = renderBar()
     const input = screen.getByRole('textbox', { name: 'Find in file' })
 
     const scrollSpy = vi.spyOn(input, 'scrollIntoView').mockImplementation(() => {})
-    // vitest's spyOn records one install-time invocation when it patches the
-    // prototype method — drop it so the count reflects real calls only.
     scrollSpy.mockClear()
     fireEvent.change(input, { target: { value: 'f' } })
     fireEvent.change(input, { target: { value: 'fo' } })
     fireEvent.change(input, { target: { value: 'foo' } })
 
     expect(onQueryChange).toHaveBeenCalledTimes(3)
-    expect(scrollSpy).toHaveBeenCalledTimes(3)
+    expect(scrollSpy).not.toHaveBeenCalled()
   })
 
   it('brings the field back into view when ⌘F refocuses it after a jump', () => {

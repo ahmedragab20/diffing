@@ -164,4 +164,13 @@ describe("review journal durability gate", () => {
     }
     expect(records).toEqual([1, 2, 3, 4, 5]);
   });
+
+  it("throws corrupt_store (not outcome_unknown) when journal size drifts externally", async () => {
+    const path = await directory();
+    const store = await open(path);
+    await write(store);
+    await appendFile(join(path, "review.jsonl"), "extra");
+    await expect(write(store, "two", 1)).rejects.toMatchObject({ code: "corrupt_store" });
+    expect(() => store.read()).toThrow("outcome_unknown");
+  });
 });

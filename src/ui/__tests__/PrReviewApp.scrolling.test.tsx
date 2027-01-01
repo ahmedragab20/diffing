@@ -449,7 +449,7 @@ describe("PR review scrolling regression", () => {
     await flush();
     expect(scrollIntoView).toHaveBeenCalledWith({
       block: "start",
-      behavior: "smooth",
+      behavior: "auto",
     });
     expect(scrollIntoView.mock.instances[0]).toBe(screen.getByTestId("card-b.ts"));
     expect(frames.size).toBe(0);

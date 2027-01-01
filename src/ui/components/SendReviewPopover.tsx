@@ -10,8 +10,8 @@ interface SendReviewPopoverProps {
   totalFileCount: number
   viewedFileCount: number
   requireViewAllBeforeSend: boolean
-  onEditComment: (id: string, body: string) => void
-  onDeleteComment: (id: string) => void
+  onEditComment: (id: string, body: string) => void | Promise<unknown>
+  onDeleteComment: (id: string) => void | Promise<unknown>
   onSend: (
     decision: ReviewDecision,
     generalComment?: string,
@@ -59,7 +59,16 @@ export function SendReviewPopover({
     setLocalOpen(next)
     onOpenChange?.(next)
   }
-  const { handleOpenChange } = useSubmitPanelSize()
+  const {
+    popoverStyle,
+    activePreset,
+    applyPreset,
+    startResize,
+    startLeftResize,
+    startCornerResize,
+    handleOpenChange,
+    panelRef,
+  } = useSubmitPanelSize()
   const count = comments.length
   // Landing focus on the Approve verdict (not the size presets) on open.
   const approveRef = useRef<HTMLButtonElement>(null)
@@ -67,7 +76,13 @@ export function SendReviewPopover({
   return (
     <Popover
       open={open}
-      onOpenChange={(next, details) => handleOpenChange(next, details, setOpen)}
+      onOpenChange={(next, details) => {
+        if (!next && document.querySelector('[role="alertdialog"]')) {
+          details?.cancel?.()
+          return
+        }
+        handleOpenChange(next, details, setOpen)
+      }}
       ariaLabel="Submit your review to the agent"
       className="send-review-popover"
       initialFocus={approveRef}
@@ -119,6 +134,13 @@ export function SendReviewPopover({
         onCopyMarkdown={onCopyMarkdown}
         onCancel={() => setOpen(false)}
         initialFocusRef={approveRef}
+        popoverStyle={popoverStyle}
+        activePreset={activePreset}
+        applyPreset={applyPreset}
+        startResize={startResize}
+        startLeftResize={startLeftResize}
+        startCornerResize={startCornerResize}
+        panelRef={panelRef}
       />
     </Popover>
   )

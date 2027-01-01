@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { ChevronLeft, ChevronRight, MessageCircle } from "lucide-react";
 import type { PrTimelineItem } from "../../lib/pr-timeline";
 import { Markdown } from "./Markdown";
@@ -14,16 +14,34 @@ export function PrConversationTimeline({
   items,
   total,
   cursor,
+  pageSize = 20,
   onPage,
 }: {
   items: PrTimelineItem[];
   total: number;
   cursor: number;
+  pageSize?: number;
   onPage?: (cursor: number) => void;
 }) {
   const [active, setActive] = useState(0);
+  const pendingEdgeRef = useRef<"start" | "end" | null>(null);
+
+  useEffect(() => {
+    const maxIndex = Math.max(0, items.length - 1);
+    if (pendingEdgeRef.current === "start") {
+      setActive(0);
+      pendingEdgeRef.current = null;
+    } else if (pendingEdgeRef.current === "end") {
+      setActive(Math.min(Math.max(0, pageSize - 1), maxIndex));
+      pendingEdgeRef.current = null;
+    } else {
+      setActive((current) => Math.min(current, maxIndex));
+    }
+  }, [cursor, items.length, pageSize]);
+
   if (items.length === 0 && total === 0) return null;
-  const item = items[Math.min(active, items.length - 1)] ?? items[0];
+  const safeActive = Math.min(active, Math.max(0, items.length - 1));
+  const item = items[safeActive] ?? items[0];
   if (!item) return null;
 
   return (
@@ -33,16 +51,19 @@ export function PrConversationTimeline({
           <MessageCircle size={13} aria-hidden="true" /> Conversation
         </span>
         <span>
-          {cursor + active + 1} / {total}
+          {cursor + safeActive + 1} / {total}
         </span>
         <nav aria-label="Walk conversation">
           <button
             type="button"
             className="btn btn-sm commit-walk-btn"
-            disabled={cursor === 0 && active === 0}
+            disabled={cursor === 0 && safeActive === 0}
             onClick={() => {
-              if (active > 0) setActive((value) => value - 1);
-              else onPage?.(Math.max(0, cursor - items.length));
+              if (safeActive > 0) setActive((value) => value - 1);
+              else {
+                pendingEdgeRef.current = "end";
+                onPage?.(Math.max(0, cursor - pageSize));
+              }
             }}
             aria-label="Newer conversation item"
           >
@@ -51,10 +72,13 @@ export function PrConversationTimeline({
           <button
             type="button"
             className="btn btn-sm commit-walk-btn"
-            disabled={cursor + active + 1 >= total}
+            disabled={cursor + safeActive + 1 >= total}
             onClick={() => {
-              if (active < items.length - 1) setActive((value) => value + 1);
-              else onPage?.(cursor + items.length);
+              if (safeActive < items.length - 1) setActive((value) => value + 1);
+              else {
+                pendingEdgeRef.current = "start";
+                onPage?.(cursor + pageSize);
+              }
             }}
             aria-label="Older conversation item"
           >

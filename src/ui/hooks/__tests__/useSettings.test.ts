@@ -1,14 +1,16 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
 import { renderHook, waitFor, act } from '@testing-library/react'
-import { useSettings } from '../useSettings.js'
+import { useSettings, resetSettingsStoreForTest } from '../useSettings.js'
 
 const mockFetch = vi.fn()
 
 beforeEach(() => {
+  resetSettingsStoreForTest()
   vi.stubGlobal('fetch', mockFetch)
 })
 
 afterEach(() => {
+  resetSettingsStoreForTest()
   vi.unstubAllGlobals()
 })
 
@@ -108,15 +110,129 @@ describe('useSettings', () => {
     expect(result.current.settings.defaultTabSize).toBe(8)
     expect(result.current.settings.untracked).toBe(true)
 
-    // Persistence is debounced and runs out of the state updater, so the PUT
-    // lands shortly after the state change rather than synchronously.
+    // Persistence is debounced and sends the merged partial patch.
     await waitFor(() =>
       expect(mockFetch).toHaveBeenCalledWith('/api/settings', {
         method: 'PUT',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ ...apiSettings, staged: false, defaultTabSize: 8 }),
+        body: JSON.stringify({ staged: false, defaultTabSize: 8 }),
       }),
     )
+  })
+
+  it('shares one store across consumers, dedupes initial fetch, and merges concurrent patches', async () => {
+    mockFetch.mockResolvedValue({
+      json: () => Promise.resolve(defaultSettings),
+    })
+
+    const first = renderHook(() => useSettings())
+    const second = renderHook(() => useSettings())
+    await waitFor(() => expect(first.result.current.loaded).toBe(true))
+    expect(second.result.current.loaded).toBe(true)
+
+    const getCalls = mockFetch.mock.calls.filter(([url]) => url === '/api/settings')
+    expect(getCalls).toHaveLength(1)
+
+    const savedReplies = [{ id: 'r1', title: 'LGTM', body: 'Looks good!' }]
+    act(() => {
+      first.result.current.updateSettings({ diffStyle: 'unified' })
+      second.result.current.updateSettings({ savedReplies })
+    })
+
+    expect(first.result.current.settings.diffStyle).toBe('unified')
+    expect(first.result.current.settings.savedReplies).toEqual(savedReplies)
+    expect(second.result.current.settings.diffStyle).toBe('unified')
+    expect(second.result.current.settings.savedReplies).toEqual(savedReplies)
+
+    await waitFor(() =>
+      expect(mockFetch).toHaveBeenCalledWith('/api/settings', {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ diffStyle: 'unified', savedReplies }),
+      }),
+    )
+  })
+
+  it('flushes pending patches with keepalive on pagehide and visibilitychange hidden', async () => {
+    mockFetch.mockResolvedValue({
+      json: () => Promise.resolve(defaultSettings),
+    })
+
+    const { result } = renderHook(() => useSettings())
+    await waitFor(() => expect(result.current.loaded).toBe(true))
+    mockFetch.mockClear()
+
+    act(() => {
+      result.current.updateSettings({ diffStyle: 'unified' })
+      window.dispatchEvent(new Event('pagehide'))
+    })
+
+    expect(mockFetch).toHaveBeenCalledWith('/api/settings', {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ diffStyle: 'unified' }),
+      keepalive: true,
+    })
+
+    mockFetch.mockClear()
+    Object.defineProperty(document, 'visibilityState', {
+      configurable: true,
+      value: 'hidden',
+    })
+    try {
+      act(() => {
+        result.current.updateSettings({ lineWrap: true })
+        document.dispatchEvent(new Event('visibilitychange'))
+      })
+      expect(mockFetch).toHaveBeenCalledWith('/api/settings', {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ lineWrap: true }),
+        keepalive: true,
+      })
+    } finally {
+      Object.defineProperty(document, 'visibilityState', {
+        configurable: true,
+        value: 'visible',
+      })
+    }
+  })
+
+  it('preserves pending local updates made before initial GET resolves', async () => {
+    let resolveGet!: (value: { json: () => Promise<Partial<typeof defaultSettings>> }) => void
+    mockFetch.mockReturnValueOnce(new Promise((resolve) => { resolveGet = resolve }))
+
+    const { result } = renderHook(() => useSettings())
+    act(() => {
+      result.current.updateSettings({ diffStyle: 'unified' })
+    })
+    await act(async () => {
+      resolveGet({ json: () => Promise.resolve({ diffStyle: 'split', fontSize: 16 }) })
+    })
+
+    await waitFor(() => expect(result.current.loaded).toBe(true))
+    expect(result.current.settings.diffStyle).toBe('unified')
+    expect(result.current.settings.fontSize).toBe(16)
+  })
+
+  it('preserves local updates flushed before initial GET resolves', async () => {
+    let resolveGet!: (value: { json: () => Promise<Partial<typeof defaultSettings>> }) => void
+    mockFetch
+      .mockReturnValueOnce(new Promise((resolve) => { resolveGet = resolve }))
+      .mockResolvedValue({ json: () => Promise.resolve({ ok: true }) })
+
+    const { result } = renderHook(() => useSettings())
+    act(() => {
+      result.current.updateSettings({ diffStyle: 'unified' })
+      window.dispatchEvent(new Event('pagehide'))
+    })
+    await act(async () => {
+      resolveGet({ json: () => Promise.resolve({ diffStyle: 'split', fontSize: 18 }) })
+    })
+
+    await waitFor(() => expect(result.current.loaded).toBe(true))
+    expect(result.current.settings.diffStyle).toBe('unified')
+    expect(result.current.settings.fontSize).toBe(18)
   })
 
   it('mirrors global AI preferences into the surface settings copy', async () => {

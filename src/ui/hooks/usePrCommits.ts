@@ -143,14 +143,16 @@ export function usePrCommits(
     setViewed,
     total: list.data?.total ?? 0,
     complete: list.data?.complete ?? true,
-    listLoading: list.isLoading,
+    listLoading: list.isLoading || list.isFetching,
+    listFetching: list.isFetching,
     listError: list.error,
     retryList: list.refetch,
     patch:
       diff.data?.sha === selectedSha && diff.data.headSha === headSha
         ? diff.data.patch
         : null,
-    diffLoading: !!selectedSha && diff.isLoading,
+    diffLoading: !!selectedSha && (diff.isLoading || diff.isFetching),
+    diffFetching: !!selectedSha && diff.isFetching,
     diffError: selectedSha ? diff.error : null,
     retryDiff: diff.refetch,
   };

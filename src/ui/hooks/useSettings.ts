@@ -1,4 +1,4 @@
-import { useState, useEffect, useCallback, useRef } from "react";
+import { useCallback, useEffect, useSyncExternalStore } from "react";
 
 export type LineDiffType = "word" | "word-alt" | "char" | "none";
 export type DiffIndicators = "classic" | "bars" | "none";
@@ -133,58 +133,182 @@ export function resolveMonoFont(monoFont?: string | null): string {
 		: `"JetBrains Mono", ${MONO_FALLBACK}`;
 }
 
-export function useSettings() {
-	const [settings, setSettings] = useState<Settings>(DEFAULTS);
-	const [loaded, setLoaded] = useState(false);
+type SettingsSnapshot = {
+	settings: Settings;
+	loaded: boolean;
+};
 
-	// Skip persisting the very first state we hydrate from the server.
-	const skipPersistRef = useRef(true);
+const INITIAL_SNAPSHOT: SettingsSnapshot = {
+	settings: DEFAULTS,
+	loaded: false,
+};
 
-	useEffect(() => {
-		fetch("/api/settings")
-			.then((res) => res.json())
-			.then((data) => {
-				skipPersistRef.current = true;
-				setSettings({ ...DEFAULTS, ...data });
-				setLoaded(true);
-			})
-			.catch(() => setLoaded(true));
-	}, []);
+let snapshot: SettingsSnapshot = INITIAL_SNAPSHOT;
+const listeners = new Set<() => void>();
+let loadPromise: Promise<void> | null = null;
+let loadGeneration = 0;
+let pendingPatch: Partial<Settings> = {};
+let preLoadFlushedPatch: Partial<Settings> = {};
+let preLoadAiPatch: Partial<Settings> = {};
+let persistTimer: ReturnType<typeof setTimeout> | null = null;
+let globalListenersAttached = false;
 
-	// AiProvider spans every route while each surface owns a local useSettings
-	// instance. Mirror AI preference changes into that local copy so a later
-	// display-setting save cannot overwrite the globally selected model.
-	useEffect(() => {
-		const onAiSettings = (event: Event) => {
-			const patch = (event as CustomEvent<Partial<Settings>>).detail;
-			if (!patch) return;
-			setSettings((prev) => ({ ...prev, ...patch }));
-		};
-		window.addEventListener("diffing-ai-settings", onAiSettings);
-		return () => window.removeEventListener("diffing-ai-settings", onAiSettings);
-	}, []);
+function emit() {
+	for (const listener of listeners) listener();
+}
 
-	// Persist settings whenever they change, debounced. Keeping the network
-	// write out of the state updater keeps the updater pure (no double PUT in
-	// StrictMode) and coalesces rapid changes (e.g. dragging font size).
-	useEffect(() => {
-		if (skipPersistRef.current) {
-			skipPersistRef.current = false;
-			return;
+function flushPendingSettings(keepalive = false) {
+	if (persistTimer) {
+		clearTimeout(persistTimer);
+		persistTimer = null;
+	}
+	if (Object.keys(pendingPatch).length === 0) return;
+	const patch = pendingPatch;
+	if (!snapshot.loaded) {
+		preLoadFlushedPatch = { ...preLoadFlushedPatch, ...patch };
+	}
+	pendingPatch = {};
+	fetch("/api/settings", {
+		method: "PUT",
+		headers: { "Content-Type": "application/json" },
+		body: JSON.stringify(patch),
+		...(keepalive ? { keepalive: true } : {}),
+	}).catch(() => {});
+}
+
+function applyPatch(patch: Partial<Settings>, persist: boolean) {
+	snapshot = { ...snapshot, settings: { ...snapshot.settings, ...patch } };
+	if (persist) {
+		if (Object.keys(patch).length > 0) {
+			pendingPatch = { ...pendingPatch, ...patch };
+			if (persistTimer) clearTimeout(persistTimer);
+			persistTimer = setTimeout(() => flushPendingSettings(false), 300);
 		}
-		const id = setTimeout(() => {
-			fetch("/api/settings", {
-				method: "PUT",
-				headers: { "Content-Type": "application/json" },
-				body: JSON.stringify(settings),
-			}).catch(() => {});
-		}, 300);
-		return () => clearTimeout(id);
-	}, [settings]);
+	} else if (!snapshot.loaded) {
+		preLoadAiPatch = { ...preLoadAiPatch, ...patch };
+	}
+	emit();
+}
+
+function onAiSettings(event: Event) {
+	const patch = (event as CustomEvent<Partial<Settings>>).detail;
+	if (!patch) return;
+	// AiProvider spans every route and writes directly to PUT /api/settings, so
+	// mirror its patch into the shared store without re-persisting it.
+	applyPatch(patch, false);
+}
+
+function onPageHide() {
+	flushPendingSettings(true);
+}
+
+function onVisibilityChange() {
+	if (typeof document !== "undefined" && document.visibilityState === "hidden") {
+		flushPendingSettings(true);
+	}
+}
+
+function ensureGlobalListeners() {
+	if (globalListenersAttached || typeof window === "undefined") return;
+	globalListenersAttached = true;
+	window.addEventListener("diffing-ai-settings", onAiSettings);
+	window.addEventListener("pagehide", onPageHide);
+	if (typeof document !== "undefined") {
+		document.addEventListener("visibilitychange", onVisibilityChange);
+	}
+}
+
+function detachGlobalListeners() {
+	if (!globalListenersAttached || typeof window === "undefined") return;
+	globalListenersAttached = false;
+	window.removeEventListener("diffing-ai-settings", onAiSettings);
+	window.removeEventListener("pagehide", onPageHide);
+	if (typeof document !== "undefined") {
+		document.removeEventListener("visibilitychange", onVisibilityChange);
+	}
+}
+
+function subscribe(listener: () => void) {
+	ensureGlobalListeners();
+	listeners.add(listener);
+	return () => {
+		listeners.delete(listener);
+	};
+}
+
+function getSnapshot(): SettingsSnapshot {
+	return snapshot;
+}
+
+function getServerSnapshot(): SettingsSnapshot {
+	return INITIAL_SNAPSHOT;
+}
+
+function ensureLoaded() {
+	if (snapshot.loaded || loadPromise) return;
+	const gen = loadGeneration;
+	loadPromise = fetch("/api/settings")
+		.then((res) => res.json())
+		.then((data) => {
+			if (gen !== loadGeneration) return;
+			snapshot = {
+				settings: {
+					...DEFAULTS,
+					...data,
+					...preLoadAiPatch,
+					...preLoadFlushedPatch,
+					...pendingPatch,
+				},
+				loaded: true,
+			};
+			preLoadAiPatch = {};
+			preLoadFlushedPatch = {};
+			emit();
+		})
+		.catch(() => {
+			if (gen !== loadGeneration) return;
+			snapshot = { ...snapshot, loaded: true };
+			preLoadAiPatch = {};
+			preLoadFlushedPatch = {};
+			emit();
+		});
+}
+
+/** Reset the shared settings store between Vitest test cases. */
+export function resetSettingsStoreForTest() {
+	loadGeneration += 1;
+	if (persistTimer) {
+		clearTimeout(persistTimer);
+		persistTimer = null;
+	}
+	loadPromise = null;
+	pendingPatch = {};
+	preLoadFlushedPatch = {};
+	preLoadAiPatch = {};
+	snapshot = INITIAL_SNAPSHOT;
+	detachGlobalListeners();
+	emit();
+}
+
+export function useSettings() {
+	const state = useSyncExternalStore(
+		subscribe,
+		getSnapshot,
+		getServerSnapshot,
+	);
+
+	useEffect(() => {
+		ensureGlobalListeners();
+		ensureLoaded();
+	}, []);
 
 	const updateSettings = useCallback((patch: Partial<Settings>) => {
-		setSettings((prev) => ({ ...prev, ...patch }));
+		applyPatch(patch, true);
 	}, []);
 
-	return { settings, loaded, updateSettings };
+	return {
+		settings: state.settings,
+		loaded: state.loaded,
+		updateSettings,
+	};
 }

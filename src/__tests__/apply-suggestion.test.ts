@@ -3,6 +3,7 @@ import { describe, expect, it } from 'vitest'
 import {
   applySuggestionToContent,
   extractSuggestionBlock,
+  extractTargetLines,
 } from '../lib/apply-suggestion.js'
 
 describe('extractSuggestionBlock', () => {
@@ -84,5 +85,63 @@ describe('applySuggestionToContent', () => {
     })
     expect(result.ok).toBe(true)
     if (result.ok) expect(result.content).toBe('a\r\nB\r\nc\r\n')
+  })
+
+  it('deletes lines cleanly when the suggestion block is empty', () => {
+    expect(
+      applySuggestionToContent({
+        content: 'a\nb\nc\n',
+        lineNumber: 2,
+        body: '```suggestion\n```',
+        side: 'additions',
+      }),
+    ).toEqual({ ok: true, content: 'a\nc\n', replacedLines: 1 })
+
+    expect(
+      applySuggestionToContent({
+        content: 'only\n',
+        lineNumber: 1,
+        body: '```suggestion\n```',
+        side: 'additions',
+      }),
+    ).toEqual({ ok: true, content: '', replacedLines: 1 })
+  })
+
+  it('does not count a trailing newline as an extra line and preserves absence of trailing newline', () => {
+    expect(
+      applySuggestionToContent({
+        content: 'a\nb\n',
+        lineNumber: 3,
+        body: '```suggestion\nx\n```',
+        side: 'additions',
+      }).ok,
+    ).toBe(false)
+
+    expect(
+      applySuggestionToContent({
+        content: 'a\nb',
+        lineNumber: 2,
+        body: '```suggestion\nB\n```',
+        side: 'additions',
+      }),
+    ).toEqual({ ok: true, content: 'a\nB', replacedLines: 1 })
+
+    expect(
+      applySuggestionToContent({
+        content: 'a\nb\nc\n',
+        lineNumber: 2,
+        body: '```suggestion\n\n```',
+        side: 'additions',
+      }),
+    ).toEqual({ ok: true, content: 'a\n\nc\n', replacedLines: 1 })
+  })
+})
+
+describe('extractTargetLines', () => {
+  it('returns single and multi-line spans and null when out of range', () => {
+    expect(extractTargetLines('one\ntwo\nthree\n', 2)).toBe('two')
+    expect(extractTargetLines('one\r\ntwo\r\nthree\r\n', 3, 2)).toBe('two\r\nthree')
+    expect(extractTargetLines('one\ntwo\n', 3)).toBeNull()
+    expect(extractTargetLines('', 1)).toBeNull()
   })
 })

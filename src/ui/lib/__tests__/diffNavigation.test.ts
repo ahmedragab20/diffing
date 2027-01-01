@@ -84,6 +84,34 @@ describe("diff navigation", () => {
     expect(step).toHaveBeenCalledOnce();
   });
 
+  it("ignores keydowns inside pending composer or editable shadow-DOM elements", () => {
+    const composer = document.createElement("div");
+    composer.setAttribute("data-pending-comment", "additions:5");
+    const textarea = document.createElement("textarea");
+    composer.append(textarea);
+    document.body.append(composer);
+
+    const step = vi.fn(() => false);
+    scheduleDiffNavigation(step);
+    textarea.dispatchEvent(new KeyboardEvent("keydown", { key: "a", bubbles: true }));
+    frame();
+    expect(step).toHaveBeenCalledOnce();
+
+    const host = document.createElement("div");
+    if (typeof host.attachShadow === "function") {
+      const shadow = host.attachShadow({ mode: "open" });
+      const editable = document.createElement("div");
+      editable.setAttribute("contenteditable", "true");
+      shadow.append(editable);
+      document.body.append(host);
+      editable.dispatchEvent(
+        new KeyboardEvent("keydown", { key: "b", bubbles: true, composed: true }),
+      );
+      frame();
+      expect(step).toHaveBeenCalledTimes(2);
+    }
+  });
+
   it("waits for an unloaded target beyond 40 animation frames", () => {
     const card = document.createElement("div");
     card.id = "file-src/slow.ts";

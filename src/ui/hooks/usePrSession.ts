@@ -156,11 +156,18 @@ export function usePrComments(enabled: boolean) {
       startLineNumber?: number;
       lineContent: string;
       body: string;
+      severity?: ReviewComment["severity"];
     }) => {
       const res = await fetch("/api/gh/pr-session/comments", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(params),
+        body: JSON.stringify({
+          ...params,
+          severity:
+            params.severity && params.severity !== "none"
+              ? params.severity
+              : undefined,
+        }),
       });
       const data = (await res.json().catch(() => ({}))) as ReviewComment & {
         error?: string;
@@ -299,9 +306,9 @@ export function usePrComments(enabled: boolean) {
 
   return {
     comments,
-    addComment: addMutation.mutate,
-    removeComment: removeMutation.mutate,
-    updateComment: updateMutation.mutate,
+    addComment: addMutation.mutateAsync,
+    removeComment: removeMutation.mutateAsync,
+    updateComment: updateMutation.mutateAsync,
     addReply: replyMutation.mutateAsync,
     resolveComment,
     unresolveComment,
@@ -360,8 +367,13 @@ export function useSubmitPrReview() {
         window.clearTimeout(timeout);
       }
     },
-    onSuccess: () => {
-      queryClient.setQueryData<ReviewComment[]>(PR_COMMENTS_KEY, []);
+    onSuccess: (data, variables) => {
+      if (
+        !variables.dryRun &&
+        !(data.failedComments && data.failedComments > 0)
+      ) {
+        queryClient.setQueryData<ReviewComment[]>(PR_COMMENTS_KEY, []);
+      }
       queryClient.invalidateQueries({ queryKey: PR_SESSION_KEY });
       queryClient.invalidateQueries({ queryKey: PR_COMMENTS_KEY });
     },
@@ -384,6 +396,7 @@ export function useRefreshPrSession() {
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: PR_SESSION_KEY });
       queryClient.invalidateQueries({ queryKey: PR_COMMENTS_KEY });
+      queryClient.invalidateQueries({ queryKey: ["viewed"] });
     },
   });
 }

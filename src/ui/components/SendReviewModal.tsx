@@ -17,10 +17,14 @@ interface SendReviewModalProps extends Omit<SendReviewPanelProps, 'onCancel' | '
  */
 export function SendReviewModal({ open, onClose, ...panelProps }: SendReviewModalProps) {
   const approveRef = useRef<HTMLButtonElement>(null)
+  const handleDismiss = () => {
+    if (document.querySelector('[role="alertdialog"]')) return
+    onClose()
+  }
   return (
     <Modal
       open={open}
-      onClose={onClose}
+      onClose={handleDismiss}
       className="send-review-modal"
       ariaLabel="Submit your review to the agent"
       initialFocus={approveRef}

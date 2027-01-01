@@ -166,10 +166,16 @@ export class ReviewStore {
     this.assertOpen();
     if (!Number.isSafeInteger(after) || after < 0 || after > this.version || !Number.isSafeInteger(limit) || limit < 1 || limit > 1000) throw new ReviewStoreError("invalid_request");
     const result: ReviewTransaction[] = [];
+    const baseEnvelopeBytes = Buffer.byteLength(`{"records":[],"latest":${this.version},"next":}`);
+    let recordsBytes = 0;
     for (const record of this.records.slice(after, after + limit)) {
       const end = after + result.length + 1;
-      if (Buffer.byteLength(JSON.stringify({ records: [...result, record], latest: this.version, next: end < this.version ? end : null })) > REVIEW_STORE_LIMITS.replayBytes) break;
+      const nextValue = end < this.version ? end : null;
+      const nextRecordsBytes = recordsBytes + (result.length > 0 ? 1 : 0) + Buffer.byteLength(JSON.stringify(record));
+      const envelopeBytes = baseEnvelopeBytes + (nextValue === null ? 4 : String(nextValue).length);
+      if (envelopeBytes + nextRecordsBytes > REVIEW_STORE_LIMITS.replayBytes) break;
       result.push(record);
+      recordsBytes = nextRecordsBytes;
     }
     const end = after + result.length;
     return { records: structuredClone(result), latest: this.version, next: end < this.version ? end : null };
@@ -205,15 +211,27 @@ export class ReviewStore {
       this.owner.assertOwned();
       const handle = await open(this.journal, constants.O_WRONLY | constants.O_APPEND);
       try {
-        if ((await handle.stat()).size !== this.bytes) throw new ReviewStoreError("corrupt_store");
-        await handle.writeFile(line);
-        await this.io.beforeFlush?.();
-        await handle.sync();
-        await this.io.afterFlush?.();
-      } catch {
-        // No retries within this instance after an uncertain filesystem effect.
-        this.poisoned = true;
-        throw new ReviewStoreError("outcome_unknown", this.version);
+        let sizeMismatch = false;
+        try {
+          sizeMismatch = (await handle.stat()).size !== this.bytes;
+        } catch {
+          this.poisoned = true;
+          throw new ReviewStoreError("outcome_unknown", this.version);
+        }
+        if (sizeMismatch) {
+          this.poisoned = true;
+          throw new ReviewStoreError("corrupt_store", this.version);
+        }
+        try {
+          await handle.writeFile(line);
+          await this.io.beforeFlush?.();
+          await handle.sync();
+          await this.io.afterFlush?.();
+        } catch {
+          // No retries within this instance after an uncertain filesystem effect.
+          this.poisoned = true;
+          throw new ReviewStoreError("outcome_unknown", this.version);
+        }
       } finally { await handle.close(); }
       this.records.push(parsed.data);
       this.keys.set(write.key, parsed.data);
@@ -230,12 +248,14 @@ export class ReviewStore {
   compact(): Promise<{ backup: string }> {
     return this.enqueue(async () => {
       this.assertOpen();
+      const compacted = this.records.map((record) => JSON.stringify(record) + "\n").join("");
+      const compactedBytes = Buffer.byteLength(compacted);
       const temporary = join(this.directory, `.review-${randomUUID()}.jsonl`);
       const backup = join(this.directory, `review.backup-${randomUUID()}.jsonl`);
       try {
         const handle = await open(temporary, "wx", 0o600);
         try {
-          await handle.writeFile(this.records.map((record) => JSON.stringify(record) + "\n").join(""));
+          await handle.writeFile(compacted);
           await handle.sync();
           await this.io.afterCompactFlush?.();
         } finally { await handle.close(); }
@@ -245,6 +265,7 @@ export class ReviewStore {
         await rename(temporary, this.journal);
         await this.io.afterCompactRename?.();
         await syncDirectory(this.directory);
+        this.bytes = compactedBytes;
       } catch {
         this.poisoned = true;
         throw new ReviewStoreError("outcome_unknown", this.version);

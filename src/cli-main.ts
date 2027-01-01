@@ -14,6 +14,7 @@ import {
 } from "./lib/diff-options.js";
 import { runTerminalDiff, validateEnvironment } from "./lib/diff-engine.js";
 import { generateSessionToken, isWildcardBindHost } from "./lib/server-auth.js";
+import { sessionApiOrigin } from "./lib/session-fetch.js";
 import { appendSessionToken } from "./lib/session-url.js";
 import { loadSettings } from "./lib/settings.js";
 import {
@@ -419,7 +420,7 @@ if (activeSession && opts.replaceSession) {
 		console.error(
 			`Stopping active diffing session (pid ${activeSession.pid})…`,
 		);
-		await stopLockOwner(activeSession);
+		await stopLockOwner(activeSession, { lockMatches: () => true });
 	} catch (error) {
 		startupLease.release();
 		const detail = error instanceof Error ? error.message : String(error);
@@ -473,8 +474,9 @@ try {
 startupLease?.release();
 startupLease = null;
 
+const sessionOrigin = sessionApiOrigin(host, actualPort);
 const localUrl = appendSessionToken(
-	`http://${host === "0.0.0.0" ? "127.0.0.1" : host}:${actualPort}${prMode ? "/gh/pr" : ""}`,
+	`${sessionOrigin}${prMode ? "/gh/pr" : ""}`,
 	authToken ?? undefined,
 );
 
@@ -491,11 +493,10 @@ console.error(
 if (openModulePromise) {
 	try {
 		const settings = loadSettings();
-		const openHost = host === "0.0.0.0" ? "127.0.0.1" : host;
 		// PR mode mounts <PrReviewApp> only on `/gh/pr` — open that path so the
 		// user lands on Submit-to-GitHub instead of the local review surface.
 		const openUrl = appendSessionToken(
-			`http://${openHost}:${actualPort}${prMode ? "/gh/pr" : ""}`,
+			`${sessionOrigin}${prMode ? "/gh/pr" : ""}`,
 			authToken ?? undefined,
 		);
 		const openModule = await openModulePromise;
@@ -579,13 +580,11 @@ export function findTuiBinary(requireViewer = false): string | null {
 
 /**
  * Fall back to default `git diff` output when the TUI cannot run.
- * Re-parses `args` so the terminal output exactly matches `diffing` (no flag)
- * in a non-TTY context.
+ * Clones parsed `opts` so modes like `diffing show <rev> --tui | cat` preserve
+ * `showMode` and other already-resolved fields.
  */
-function runTerminalFallback(args: string[]): number {
-	const terminalOpts = parseDiffOptions(
-		args.filter((a) => a !== "--tui" && a !== "--view"),
-	);
+function runTerminalFallback(opts: DiffOptions): number {
+	const terminalOpts = structuredClone(opts);
 	// Force `outputMode: 'terminal'` so any auto-detection logic doesn't
 	// second-guess the fallback path.
 	terminalOpts.outputMode = "terminal";
@@ -605,7 +604,7 @@ async function launchTui(args: string[], opts: DiffOptions): Promise<number> {
 	// Gate 1 — TTY. The TUI needs a real terminal for raw mode + alternate screen.
 	if (!process.stdout.isTTY || !process.stdin.isTTY) {
 		console.error(`${requestedMode} requires a TTY; falling back to git diff`);
-		return runTerminalFallback(args);
+		return runTerminalFallback(opts);
 	}
 	// Gate 2 — binary present and executable.
 	const bin = viewOnly
@@ -615,7 +614,7 @@ async function launchTui(args: string[], opts: DiffOptions): Promise<number> {
 		console.error(
 			`${viewOnly ? "compatible " : ""}diffing-tui binary not found; reinstall with \`npm i -g diffing@latest\` or build it with \`pnpm build:tui\`; falling back to git diff`,
 		);
-		return runTerminalFallback(args);
+		return runTerminalFallback(opts);
 	}
 	// Strip --tui before forwarding so the TUI binary doesn't see it twice
 	// (and so the rest of the args mirror the web/terminal flows). The TUI
@@ -647,14 +646,14 @@ async function launchTui(args: string[], opts: DiffOptions): Promise<number> {
 		return 0;
 	}
 	const activeSession = opts.replaceSession
-		? resolveActiveServerLock(repoRoot)
+		? resolveActiveServerLock(repoRoot) ?? resolveUnresponsiveServerLock(repoRoot)
 		: null;
 	if (activeSession && opts.replaceSession) {
 		try {
 			console.error(
 				`Stopping active diffing session (pid ${activeSession.pid})…`,
 			);
-			await stopLockOwner(activeSession);
+			await stopLockOwner(activeSession, { lockMatches: () => true });
 		} catch (error) {
 			console.error(error instanceof Error ? error.message : String(error));
 			return 1;
@@ -707,7 +706,7 @@ async function launchTui(args: string[], opts: DiffOptions): Promise<number> {
 				`diffing-tui failed to start: ${err.message}; falling back to git diff`,
 			);
 			void finishTuiChild(searchBridge, () =>
-				resolveP(runTerminalFallback(args)),
+				resolveP(runTerminalFallback(opts)),
 			);
 		});
 	});

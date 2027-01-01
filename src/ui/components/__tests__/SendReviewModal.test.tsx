@@ -33,6 +33,8 @@ const mockUiStateSet = vi.fn()
 vi.mock('../../utils/uiState', () => ({
   getUiStateItem: (...args: any[]) => mockUiStateGet(...args),
   setUiStateItem: (...args: any[]) => mockUiStateSet(...args),
+  removeUiStateItem: vi.fn(),
+  registerUiStateBeforeFlush: () => () => {},
 }))
 
 // MarkdownField uses a tabs pattern that may not render well in JSDOM
@@ -170,5 +172,27 @@ describe('SendReviewModal', () => {
     // Base UI's Dialog.Popup applies initialFocus after mount/transition, so
     // wait for the focus to land rather than asserting synchronously.
     await waitFor(() => expect(approve).toHaveFocus())
+  })
+
+  it('does not dismiss the modal on Escape while the nested unviewed-files alertdialog is open', async () => {
+    const user = userEvent.setup()
+    const onClose = vi.fn()
+    renderModal({
+      onClose,
+      totalFileCount: 2,
+      viewedFileCount: 0,
+      requireViewAllBeforeSend: true,
+    })
+
+    await user.click(screen.getByRole('radio', { name: /Approve/ }))
+    await user.click(screen.getByRole('button', { name: /^Send review$/ }))
+    await screen.findByRole('alertdialog', { name: 'Send with 2 unviewed files?' })
+
+    await user.keyboard('{Escape}')
+    await waitFor(() =>
+      expect(screen.queryByRole('alertdialog', { name: 'Send with 2 unviewed files?' })).not.toBeInTheDocument(),
+    )
+    expect(onClose).not.toHaveBeenCalled()
+    expect(screen.getByRole('dialog', { name: 'Submit your review to the agent' })).toBeInTheDocument()
   })
 })

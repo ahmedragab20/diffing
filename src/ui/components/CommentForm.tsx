@@ -1,4 +1,4 @@
-import { useState, useRef, useEffect, type ReactNode } from "react";
+import { useState, useRef, useEffect, useId, type ReactNode } from "react";
 import { Select as BaseSelect } from "@base-ui-components/react/select";
 import {
   AlertOctagon,
@@ -17,6 +17,7 @@ import { FileMentionDropdown } from "./FileMentionDropdown";
 import { useSettings, type SavedReply } from "../hooks/useSettings";
 import type { CommentSeverity } from "../../lib/types";
 import { InputDialog } from "../primitives/InputDialog";
+import { Popover } from "../primitives/Popover";
 import { useOptionalAi } from "../ai/AiContext";
 import type {
   AiDiffSelection,
@@ -222,12 +223,17 @@ export function CommentForm({
   const { haptic, sound } = useFeedback();
   const { settings, updateSettings } = useSettings();
   const savedReplies: SavedReply[] = settings.savedReplies ?? [];
+  const baselineBody = initialBody ?? "";
+  const hasStoredDraftRef = useRef(false);
   const [body, setBody] = useState(() => {
     if (draftKey) {
       const draft = getDraft(draftKey);
-      if (draft) return draft;
+      if (draft) {
+        hasStoredDraftRef.current = true;
+        return draft;
+      }
     }
-    return initialBody || "";
+    return baselineBody;
   });
   const [severity, setSeverity] = useState<CommentSeverity>("none");
   const submittingRef = useRef(false);
@@ -243,6 +249,7 @@ export function CommentForm({
   const previewRef = useRef<HTMLDivElement>(null);
 
   const mention = useFileMention(body, setBody);
+  const mentionListboxId = useId();
   const ai = useOptionalAi();
 
   const focusField = (el: HTMLElement | null) => {
@@ -338,10 +345,23 @@ export function CommentForm({
   }, [autoFocus]);
 
   useEffect(() => {
-    if (draftKey) {
+    if (!draftKey) return;
+    if (body !== baselineBody) {
+      hasStoredDraftRef.current = true;
       setDraft(body, draftKey);
+    } else if (hasStoredDraftRef.current) {
+      hasStoredDraftRef.current = false;
+      clearDraft(draftKey);
     }
-  }, [body, draftKey]);
+  }, [body, baselineBody, draftKey]);
+
+  const handleCancel = () => {
+    if (draftKey) {
+      hasStoredDraftRef.current = false;
+      clearDraft(draftKey);
+    }
+    onCancel();
+  };
 
   const handleSubmit = async () => {
     const trimmed = body.trim();
@@ -369,12 +389,8 @@ export function CommentForm({
   /** Pre-fill a GitHub-style ```suggestion fence from the selected line content. */
   const insertSuggestion = () => {
     if (!lineContent) return;
-    // Strip leading +/- markers from the reviewed line snapshot.
-    const code = lineContent
-      .split("\n")
-      .map((l) => l.replace(/^[+\- ]/, ""))
-      .join("\n");
-    const fence = `\`\`\`suggestion\n${code}\n\`\`\`\n`;
+    const normalized = lineContent.replace(/\r\n/g, "\n").replace(/\n$/, "");
+    const fence = `\`\`\`suggestion\n${normalized}\n\`\`\`\n`;
     setBody((prev) => {
       if (!prev.trim()) return fence;
       if (prev.includes("```suggestion")) return prev;
@@ -388,6 +404,9 @@ export function CommentForm({
     if (e.nativeEvent.isComposing || e.nativeEvent.keyCode === 229) return;
     if (mention.handleKeyDown(e)) {
       e.stopPropagation();
+      if (e.key === "Escape") {
+        e.nativeEvent.stopImmediatePropagation?.();
+      }
       return;
     }
     if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) {
@@ -401,10 +420,17 @@ export function CommentForm({
       setActiveTab((t) => (t === "write" ? "preview" : "write"));
     }
     if (e.key === "Escape") {
+      if (showSavedReplies) {
+        e.preventDefault();
+        e.stopPropagation();
+        e.nativeEvent.stopImmediatePropagation?.();
+        setShowSavedReplies(false);
+        return;
+      }
       if (body.includes("\n") || submittingRef.current) return;
       e.preventDefault();
       e.stopPropagation();
-      onCancel();
+      handleCancel();
     }
   };
 
@@ -684,17 +710,48 @@ export function CommentForm({
             )}
             {savedReplies.length > 0 && (
               <div className="comment-form-saved-replies">
-                <button
-                  type="button"
-                  className="btn btn-sm comment-form-suggest-btn"
-                  onClick={() => setShowSavedReplies((v) => !v)}
-                  aria-expanded={showSavedReplies}
-                  title="Insert a saved reply template"
+                <Popover
+                  open={showSavedReplies}
+                  onOpenChange={(next) => setShowSavedReplies(next)}
+                  side="top"
+                  align="start"
+                  ariaLabel="Saved replies"
+                  className="comment-form-saved-popover"
+                  trigger={
+                    <button
+                      type="button"
+                      className="btn btn-sm comment-form-suggest-btn"
+                      title="Insert a saved reply template"
+                    >
+                      Saved replies
+                    </button>
+                  }
                 >
-                  Saved replies
-                </button>
-                {showSavedReplies && (
-                  <ul className="comment-form-saved-list" role="listbox">
+                  <ul
+                    className="comment-form-saved-list"
+                    role="listbox"
+                    aria-label="Saved replies"
+                    ref={(el) => {
+                      if (!el) return;
+                      el.style.position = "static";
+                      el.style.margin = "0";
+                      el.style.border = "none";
+                      el.style.boxShadow = "none";
+                      el.style.background = "transparent";
+                      el.style.minWidth = "200px";
+                    }}
+                    onKeyDown={(e) => {
+                      if (e.key === "Escape") {
+                        e.preventDefault();
+                        e.stopPropagation();
+                        e.nativeEvent.stopImmediatePropagation?.();
+                        setShowSavedReplies(false);
+                        requestAnimationFrame(() =>
+                          focusField(textareaRef.current),
+                        );
+                      }
+                    }}
+                  >
                     {savedReplies.map((r) => (
                       <li key={r.id}>
                         <button
@@ -708,20 +765,20 @@ export function CommentForm({
                           type="button"
                           className="comment-form-saved-delete"
                           aria-label={`Delete template ${r.title}`}
-                          onClick={() =>
-                            updateSettings({
-                              savedReplies: savedReplies.filter(
-                                (x) => x.id !== r.id,
-                              ),
-                            })
-                          }
+                          onClick={() => {
+                            const next = savedReplies.filter(
+                              (x) => x.id !== r.id,
+                            );
+                            updateSettings({ savedReplies: next });
+                            if (next.length === 0) setShowSavedReplies(false);
+                          }}
                         >
                           ×
                         </button>
                       </li>
                     ))}
                   </ul>
-                )}
+                </Popover>
               </div>
             )}
             <button
@@ -766,6 +823,20 @@ export function CommentForm({
               placeholder="Leave a review comment (supports Markdown and Pasting Clipboard Images)..."
               rows={4}
               aria-label="Comment body"
+              aria-autocomplete="list"
+              aria-controls={
+                mention.isOpen && mention.results.length > 0
+                  ? mentionListboxId
+                  : undefined
+              }
+              aria-expanded={
+                mention.isOpen && mention.results.length > 0 ? true : undefined
+              }
+              aria-activedescendant={
+                mention.isOpen && mention.results[mention.focusedIndex]
+                  ? `${mentionListboxId}-option-${mention.focusedIndex}`
+                  : undefined
+              }
               className="comment-form-textarea"
             />
             {mention.isOpen && (
@@ -776,6 +847,9 @@ export function CommentForm({
                 cursorTop={mention.cursorTop}
                 onSelect={mention.onSelect}
                 onHover={mention.setFocusedIndex}
+                anchorEl={mention.textareaEl}
+                listboxId={mentionListboxId}
+                onDismiss={mention.dismiss}
               />
             )}
           </div>
@@ -870,7 +944,7 @@ export function CommentForm({
           <button
             type="button"
             className="btn btn-secondary btn-sm"
-            onClick={onCancel}
+            onClick={handleCancel}
             disabled={submitting}
           >
             Cancel

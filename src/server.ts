@@ -19,7 +19,9 @@ import {
 } from "./lib/file-schema.js";
 import { serve } from "@hono/node-server";
 import {
+	clearTabSizeCache,
 	getFileContent,
+	getGitDir,
 	getRepoRoot,
 	getProjectStorageDir,
 	getMergeStatus,
@@ -27,6 +29,7 @@ import {
 	listRepoFiles,
 	revertHunk,
 	getHunkHistory,
+	isValidCommitSha,
 } from "./lib/git.js";
 import {
 	searchFiles,
@@ -105,6 +108,7 @@ import {
 	toSafeRelativePath,
 	toSafeLiteralRelativePath,
 } from "./lib/path.js";
+import { parseGitDiffHeaderPaths } from "./lib/git-path.js";
 import {
 	resolveEditorCommand,
 	type EditorChoice,
@@ -179,6 +183,7 @@ import {
 	resolvedFromSession,
 	submitReview as githubSubmitReview,
 	fetchExistingCommentsViaGh,
+	fetchExistingCommentsViaGhDetailed,
 	fetchExistingReviewsViaGh,
 	submitPendingReviewViaGh,
 	deletePendingReviewViaGh,
@@ -189,9 +194,13 @@ import {
 	parsePrRef,
 	detectCwdRepo,
 	expandMultiLineComments,
+	expandMultiLineCommentsWithIds,
 	classifyPrComments,
 	buildReviewPayload,
+	formatDraftCommentBody,
 } from "./lib/github.js";
+import { isLockProcessAlive } from "./lib/server-lock.js";
+import { rewriteLocalAttachmentsInBodies } from "./lib/github-attachments.js";
 import { createDefaultAdapters } from "./lib/ai/adapters.js";
 import { SystemSecretStore } from "./lib/ai/secrets.js";
 import { AiService, type AiPreparedRun } from "./lib/ai/service.js";
@@ -317,11 +326,101 @@ function collectPrAvatarUrls(session: PrSession): Set<string> {
 		add(comment.author?.avatarUrl);
 		for (const reply of comment.replies) add(reply.author?.avatarUrl);
 	}
+	for (const ic of session.issueComments ?? []) add(ic.author?.avatarUrl);
+	for (const ev of session.timelineEvents ?? []) add(ev.actor?.avatarUrl);
 	return urls;
 }
 
 function isCustomMode(opts: DiffOptions): boolean {
-	return opts.revisions.length > 0 || opts.pathspecs.length > 0 || opts.showMode;
+	return (
+		opts.revisions.length > 0 ||
+		opts.pathspecs.length > 0 ||
+		opts.showMode ||
+		opts.includeUnstaged === false
+	);
+}
+
+/**
+ * Validate inline PR draft anchors against the diff hunks present in `patch`.
+ * Only rejects when a file's hunk headers are present in the patch and the
+ * comment's target line (or startLine) is outside every hunk for that side.
+ */
+function validateDraftAnchorsAgainstPatch(
+	comments: ReviewComment[],
+	patch: string,
+): string[] {
+	const inline = comments.filter(
+		(c) => c.status === "open" && c.lineNumber > 0,
+	);
+	if (inline.length === 0 || !patch.trim()) return [];
+	const hunksByFile = new Map<
+		string,
+		{ oldLines: Set<number>; newLines: Set<number>; hasHunks: boolean }
+	>();
+	let current:
+		| { oldLines: Set<number>; newLines: Set<number>; hasHunks: boolean }
+		| undefined;
+	let oldLine = 0;
+	let newLine = 0;
+	let inHunk = false;
+	for (const rawLine of patch.replace(/\r\n/g, "\n").split("\n")) {
+		if (rawLine.startsWith("diff --git ")) {
+			const parsed = parseGitDiffHeaderPaths(rawLine);
+			if (parsed) {
+				const key = parsed[1];
+				let entry = hunksByFile.get(key);
+				if (!entry) {
+					entry = {
+						oldLines: new Set<number>(),
+						newLines: new Set<number>(),
+						hasHunks: false,
+					};
+					hunksByFile.set(key, entry);
+				}
+				current = entry;
+			} else {
+				current = undefined;
+			}
+			inHunk = false;
+			continue;
+		}
+		if (!current) continue;
+		const hunkMatch = /^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@/.exec(rawLine);
+		if (hunkMatch) {
+			oldLine = Number(hunkMatch[1]);
+			newLine = Number(hunkMatch[2]);
+			current.hasHunks = true;
+			inHunk = true;
+			continue;
+		}
+		if (!inHunk) continue;
+		if (rawLine.startsWith("+")) {
+			current.newLines.add(newLine++);
+		} else if (rawLine.startsWith("-")) {
+			current.oldLines.add(oldLine++);
+		} else if (rawLine.startsWith(" ")) {
+			current.oldLines.add(oldLine++);
+			current.newLines.add(newLine++);
+		} else if (rawLine.startsWith("\\")) {
+			// "\ No newline at end of file"
+		} else {
+			inHunk = false;
+		}
+	}
+
+	const invalid: string[] = [];
+	for (const c of inline) {
+		const normalizedPath = c.filePath.replace(/\\/g, "/");
+		const entry = hunksByFile.get(normalizedPath);
+		if (!entry || !entry.hasHunks) continue;
+		const lines = c.side === "deletions" ? entry.oldLines : entry.newLines;
+		const start = c.startLineNumber ?? c.lineNumber;
+		const end = c.lineNumber;
+		if (!lines.has(end) || !lines.has(start)) {
+			invalid.push(`${normalizedPath}:${start === end ? end : `${start}-${end}`} (${c.side})`);
+		}
+	}
+	return invalid;
 }
 
 /**
@@ -440,7 +539,9 @@ export function createApp(
 	app.use("*", (c, next) => {
 		if (
 			c.req.path === "/api/comments" ||
-			c.req.path.startsWith("/api/comments/")
+			c.req.path.startsWith("/api/comments/") ||
+			c.req.path === "/api/gh/pr-session/comments" ||
+			c.req.path.startsWith("/api/gh/pr-session/comments/")
 		) {
 			return limitCommentBody(c, next);
 		}
@@ -460,28 +561,57 @@ export function createApp(
 		}),
 	);
 	// Mutable so the UI can live-toggle whitespace (and future) options without
-	// restarting the server. Seeded from startup CLI flags / defaults.
-	let diffOpts: DiffOptions = { ...diffOptsInput };
+	// restarting the server. Seeded from startup CLI flags and persisted settings.
+	const initialSettings = loadSettings();
+	let diffOpts: DiffOptions = {
+		...diffOptsInput,
+		ignoreSpaceChange:
+			diffOptsInput.ignoreSpaceChange || Boolean(initialSettings.ignoreSpaceChange),
+		ignoreAllSpace:
+			diffOptsInput.ignoreAllSpace || Boolean(initialSettings.ignoreAllSpace),
+	};
 	const customMode = isCustomMode(diffOpts);
 	const store = commentStore ?? new FileCommentStore();
 	const plans = planStore ?? new FilePlanStore();
 	const mockups = mockupStore ?? new FileMockupStore();
 	const designSystems = designSystemStore ?? new FileDesignSystemStore();
 	const prStore = prSessionStore ?? new FilePrSessionStore();
-	let submitInFlight: Promise<{
-		ok: boolean;
-		reviewId?: number;
-		reviewUrl?: string;
-		failedComments: number;
-		authSource: string;
-		error?: string;
-		dryRun: boolean;
-	}> | null = null;
+	let submitInFlight: {
+		key: string | null;
+		promise: Promise<{
+			status: number;
+			ok: boolean;
+			reviewId?: number;
+			reviewUrl?: string;
+			htmlUrl?: string;
+			failedComments?: number;
+			failedCommentIds?: string[];
+			failedErrors?: Array<{ index: number; error: string }>;
+			ambiguousOutcome?: boolean;
+			authSource?: string;
+			error?: string;
+			headSha?: string;
+			invalidAnchors?: string[];
+			dryRun?: boolean;
+		}>;
+	} | null = null;
 	const agentDiffCache = new AgentDiffIndexCache();
 	const fileInspectSnapshots = new FileInspectSnapshots();
 	const uiStateStore = new FileUiStateStore();
 	const viewedStore = new FileViewedStore();
-	const viewedFiles = new Set<string>();
+	let commentsIndexCache: {
+		index: Awaited<ReturnType<typeof getAgentIndex>>;
+		at: number;
+	} | null = null;
+	const COMMENTS_INDEX_CACHE_TTL_MS = 2_000;
+	const invalidateDiffCaches = () => {
+		commentsIndexCache = null;
+		try {
+			if (typeof clearTabSizeCache === "function") clearTabSizeCache();
+		} catch {
+			// Unmocked optional export in isolated unit tests.
+		}
+	};
 
 	const currentViewedScope = async () => {
 		const session = prMode ? await prStore.get() : null;
@@ -657,7 +787,14 @@ export function createApp(
 		languageServers = codeIntelWorkspaces.servers;
 		void previous.close();
 	};
-	codeIntelCleanup.set(app, () => codeIntelWorkspaces.close());
+	const resourceCleanups: Array<() => void | Promise<void>> = [
+		() => codeIntelWorkspaces.close(),
+	];
+	codeIntelCleanup.set(app, async () => {
+		for (const fn of resourceCleanups) {
+			await Promise.resolve(fn()).catch(() => {});
+		}
+	});
 	const aiConversations = aiConversationStore ?? new FileAiConversationStore();
 
 	// Watch the project storage dir so any write — whether from this server's own
@@ -710,12 +847,32 @@ export function createApp(
 				}
 			});
 			storageWatcher.unref();
+			resourceCleanups.push(() => {
+				storageWatcher.close();
+				for (const timer of [
+					commentsDebounce,
+					plansDebounce,
+					mockupsDebounce,
+					designSystemDebounce,
+					prSessionDebounce,
+				]) {
+					if (timer) clearTimeout(timer);
+				}
+			});
 		} catch (err) {
 			console.warn("Failed to initialize storage watcher:", err);
 		}
 	}
 
 	let debounceTimeout: NodeJS.Timeout | null = null;
+	const triggerRepoChange = () => {
+		invalidateDiffCaches();
+		if (debounceTimeout) clearTimeout(debounceTimeout);
+		debounceTimeout = setTimeout(
+			() => broadcast("change", Date.now().toString()),
+			200,
+		);
+	};
 
 	try {
 		const watcher = watch(
@@ -742,37 +899,96 @@ export function createApp(
 				}
 
 				if (shouldTrigger) {
-					if (debounceTimeout) clearTimeout(debounceTimeout);
-					debounceTimeout = setTimeout(
-						() => broadcast("change", Date.now().toString()),
-						200,
-					);
+					triggerRepoChange();
 				}
 			},
 		);
 		watcher.unref();
+		resourceCleanups.push(() => {
+			watcher.close();
+			if (debounceTimeout) clearTimeout(debounceTimeout);
+		});
 	} catch (err) {
 		console.warn("Failed to initialize repository watcher:", err);
 	}
 
+	// Linked git worktrees store HEAD, index, and MERGE_HEAD outside repoRoot.
+	try {
+		let gitDir = "";
+		try {
+			gitDir = typeof getGitDir === "function" ? getGitDir() : "";
+		} catch {
+			gitDir = "";
+		}
+		const resolvedRoot = resolve(repoRoot);
+		const resolvedGitDir = gitDir ? resolve(gitDir) : "";
+		if (
+			resolvedGitDir &&
+			resolvedGitDir !== resolvedRoot &&
+			!resolvedGitDir.startsWith(resolvedRoot + "/") &&
+			!resolvedGitDir.startsWith(resolvedRoot + "\\") &&
+			existsSync(resolvedGitDir)
+		) {
+			const gitWatcher = watch(resolvedGitDir, (_eventType, filename) => {
+				if (!filename) return;
+				const normalized = filename.replace(/\\/g, "/");
+				if (
+					normalized === "HEAD" ||
+					normalized === "index" ||
+					normalized === "MERGE_HEAD" ||
+					normalized === "logs/HEAD" ||
+					normalized.endsWith("/HEAD") ||
+					normalized.endsWith("/index")
+				) {
+					triggerRepoChange();
+				}
+			});
+			gitWatcher.unref();
+			resourceCleanups.push(() => {
+				gitWatcher.close();
+			});
+		}
+	} catch {
+		// Linked-worktree gitdir watching is best-effort.
+	}
+
 	app.get("/api/live", async (c) => {
 		return streamSSE(c, async (stream) => {
+			let closed = false;
+			let heartbeatInterval: NodeJS.Timeout | undefined;
+			const cleanup = () => {
+				if (closed) return;
+				closed = true;
+				if (heartbeatInterval) clearInterval(heartbeatInterval);
+				activeClients.delete(sendUpdate);
+			};
 			const sendUpdate = (event: string, data: string) => {
-				stream.writeSSE({ event, data });
+				if (closed) return;
+				stream.writeSSE({ event, data }).catch(() => {
+					cleanup();
+				});
 			};
 			activeClients.add(sendUpdate);
 
 			// Confirm the connection so the client's EventSource fires `open`
 			// immediately instead of waiting for the first real event.
-			await stream.writeSSE({
-				event: "heartbeat",
-				data: Date.now().toString(),
-			});
+			try {
+				await stream.writeSSE({
+					event: "heartbeat",
+					data: Date.now().toString(),
+				});
+			} catch {
+				cleanup();
+				return;
+			}
 
-			const heartbeatInterval = setInterval(() => {
+			heartbeatInterval = setInterval(() => {
+				if (closed) return;
 				stream
 					.writeSSE({ event: "heartbeat", data: Date.now().toString() })
-					.catch(() => {});
+					.catch(() => {
+						cleanup();
+					});
 			}, 15000);
 
 			// Keep the SSE callback pending until the client disconnects. Without
@@ -780,8 +996,7 @@ export function createApp(
 			// so no events would ever reach connected clients.
 			await new Promise<void>((resolve) => {
 				stream.onAbort(() => {
-					clearInterval(heartbeatInterval);
-					activeClients.delete(sendUpdate);
+					cleanup();
 					resolve();
 				});
 			});
@@ -813,12 +1028,6 @@ export function createApp(
 					path: string;
 					type: "added" | "deleted" | "changed" | "untracked";
 				}[] = [];
-				// Best-effort tab size from the project's editorconfig.
-				const filePaths: string[] = [];
-				for (const line of prSession.diff.split("\n")) {
-					const m = /^diff --git a\/.+ b\/(.+)$/.exec(line);
-					if (m) filePaths.push(m[1]);
-				}
 				// PR overview is built entirely from fields already in pr-session.json.
 				// No extra git or `gh` calls — keeps the hot path cheap.
 				const prOverview = buildPrOverview({
@@ -894,9 +1103,10 @@ export function createApp(
 			const prSession = await prStore.get();
 			if (!prSession) throw new InspectCaptureError("source_unavailable");
 			const omitted = prSession?.diffCompleteness?.omittedPatches ?? 0;
+			const truncated = prSession?.diffCompleteness?.truncatedFiles ?? 0;
 			return {
 				patch: prSession?.diff ?? "",
-				complete: omitted === 0,
+				complete: omitted === 0 && truncated === 0,
 				layers: [{ kind: "pr", patch: prSession.diff, revision: prSession.headSha, parents: [prSession.mergeBaseSha || prSession.baseSha] }],
 				provenance: { owner: prSession.owner, repo: prSession.repo, pullNumber: prSession.pullNumber, baseSha: prSession.baseSha, headSha: prSession.headSha, title: prSession.title, url: prSession.url },
 			};
@@ -1056,8 +1266,11 @@ export function createApp(
 	const resolveFileVersion = async (
 		path: string,
 		version: "old" | "new" | "working",
+		revision?: string,
 	) => {
 		if (version !== "old" && version !== "new" && version !== "working")
+			throw new NativeFsError("invalid-request");
+		if (revision !== undefined && !isValidCommitSha(revision))
 			throw new NativeFsError("invalid-request");
 		const safePath = toSafeLiteralRelativePath(path, repoRoot);
 		if (!safePath) throw new NativeFsError("invalid-path");
@@ -1068,6 +1281,7 @@ export function createApp(
 				revisions: diffOpts.revisions,
 				showMode: diffOpts.showMode,
 				showRevspecs: diffOpts.showRevspecs,
+				...(revision ? { revision } : {}),
 			});
 		const session = await prStore.get();
 		if (!session) return null;
@@ -1152,10 +1366,14 @@ export function createApp(
 	app.get("/api/file-content", async (c) => {
 		const path = c.req.query("path");
 		const version = c.req.query("version") as "old" | "new";
+		const revision = c.req.query("revision") || undefined;
 		if (!path || !version) {
 			return c.json({ error: "Missing path or version" }, 400);
 		}
-		const content = await resolveFileVersion(path, version);
+		if (revision !== undefined && !isValidCommitSha(revision)) {
+			return c.json({ error: "Invalid revision" }, 400);
+		}
+		const content = await resolveFileVersion(path, version, revision);
 		if (!content) {
 			return c.json({ error: "File not found" }, 404);
 		}
@@ -1178,10 +1396,14 @@ export function createApp(
 	app.get("/api/file-text", async (c) => {
 		const path = c.req.query("path");
 		const version = c.req.query("version") as "old" | "new" | "working";
+		const revision = c.req.query("revision") || undefined;
 		if (!path || !version) {
 			return c.json({ error: "Missing path or version" }, 400);
 		}
-		const buffer = await resolveFileVersion(path, version);
+		if (revision !== undefined && !isValidCommitSha(revision)) {
+			return c.json({ error: "Invalid revision" }, 400);
+		}
+		const buffer = await resolveFileVersion(path, version, revision);
 		if (!buffer) {
 			return c.json({ content: "", missing: true });
 		}
@@ -1210,13 +1432,15 @@ export function createApp(
 			let absolutePath: string | null = null;
 
 			// Repo-relative paths (diff review).
-			const relPath = toSafeRelativePath(filePath, root);
+			const relPath = toSafeLiteralRelativePath(filePath, root);
 			if (relPath) {
 				absolutePath = resolve(root, relPath);
 			} else {
-				// Absolute paths under ~/.diffing/ only (plan source mirrors live there).
+				// Absolute paths under storage root only (plan source mirrors live there).
 				const resolved = resolve(filePath);
-				const diffingHome = resolve(homedir(), ".diffing");
+				const diffingHome = resolve(
+					process.env.DIFFING_STORAGE_ROOT ?? join(homedir(), ".diffing"),
+				);
 				const underDiffing =
 					resolved === diffingHome ||
 					resolved.startsWith(diffingHome + "/") ||
@@ -1233,13 +1457,22 @@ export function createApp(
 				const command = resolveEditorCommand(editor as EditorChoice, absolutePath);
 				if (command) {
 					const { execFile } = await import("node:child_process");
-					execFile(command.cmd, command.args, (err) => {
-						if (err) {
-							console.error(
-								`Failed to launch ${editor} for ${absolutePath}: ${err.message}`,
-							);
-						}
+					const launchError = await new Promise<Error | null>((resolveLaunch) => {
+						const child = execFile(command.cmd, command.args, (err) => {
+							resolveLaunch(err ?? null);
+						});
+						child.once("error", (err) => resolveLaunch(err));
+						// If the editor stays running interactively (GUI/terminal app),
+						// don't block the HTTP response indefinitely once it successfully spawned.
+						const timer = setTimeout(() => resolveLaunch(null), 150);
+						timer.unref?.();
 					});
+					if (launchError) {
+						return c.json(
+							{ error: `Failed to launch ${editor}: ${launchError.message}` },
+							500,
+						);
+					}
 					return c.json({ ok: true });
 				}
 			}
@@ -1335,6 +1568,12 @@ export function createApp(
 	});
 
 	app.post("/api/revert-hunk", async (c) => {
+		if (prMode || customMode) {
+			return c.json(
+				{ error: "Reverting hunks is not available in this review scope" },
+				403,
+			);
+		}
 		const { filePath, hunkIndex } = await c.req.json<{
 			filePath: string;
 			hunkIndex: number;
@@ -1344,11 +1583,13 @@ export function createApp(
 		}
 		try {
 			const root = getRepoRoot();
-			const relPath = toSafeRelativePath(filePath, root);
+			const relPath = toSafeLiteralRelativePath(filePath, root);
 			if (!relPath) {
 				return c.json({ error: "Forbidden file path" }, 403);
 			}
 			await revertHunk(relPath, hunkIndex);
+			invalidateDiffCaches();
+			broadcast("change", Date.now().toString());
 			return c.json({ ok: true });
 		} catch (err: any) {
 			const stderr =
@@ -1365,30 +1606,51 @@ export function createApp(
 	});
 
 	/**
-	 * Pick a single tree-ish suitable for `git blame` from a list of revisions
-	 * or show-revspecs. `git blame` does not accept range notation, so for
-	 * `A..B` or `A...B` we use the right endpoint (the side being compared
-	 * against), which matches the diff's "destination" side.
+	 * Pick the OLD-side tree-ish suitable for `git blame` of deleted lines.
+	 * `git blame` does not accept range notation, so:
+	 *   - `show <rev>` → `<rev>^`
+	 *   - `A..B` → `A`
+	 *   - `A...B` → `merge-base(A, B)`
 	 */
-	function extractBlameRevision(
+	async function extractBlameRevision(
 		revisions: string[],
 		showRevspecs: string[],
 		showMode: boolean,
-	): string {
+	): Promise<string> {
 		const list = showMode ? showRevspecs : revisions;
 		if (list.length === 0) return "HEAD";
 		const last = list[list.length - 1];
-		// Check `...` first so that `A...B` is not misread as `A` / `..` / `B`.
 		const threeDot = last.lastIndexOf("...");
 		if (threeDot >= 0) {
-			const target = last.slice(threeDot + 3);
-			if (target) return target;
+			const left = last.slice(0, threeDot);
+			const right = last.slice(threeDot + 3);
+			if (left && right && !left.startsWith("-") && !right.startsWith("-")) {
+				try {
+					const { execFile } = await import("node:child_process");
+					const { promisify } = await import("node:util");
+					const execFileAsync = promisify(execFile);
+					const root = getRepoRoot();
+					const { stdout } = await execFileAsync(
+						"git",
+						["merge-base", left, right],
+						{
+							encoding: "utf-8",
+							cwd: root || undefined,
+						},
+					);
+					const mb = stdout.trim();
+					if (mb) return mb;
+				} catch {
+					return left;
+				}
+			}
 		}
 		const twoDot = last.lastIndexOf("..");
 		if (twoDot >= 0) {
-			const target = last.slice(twoDot + 2);
-			if (target) return target;
+			const left = last.slice(0, twoDot);
+			if (left) return left;
 		}
+		if (showMode) return `${last}^`;
 		return last;
 	}
 
@@ -1403,11 +1665,11 @@ export function createApp(
 
 		try {
 			const root = getRepoRoot();
-			const relPath = toSafeRelativePath(filePath, root);
+			const relPath = toSafeLiteralRelativePath(filePath, root);
 			if (!relPath) {
 				return c.json({ error: "Forbidden file path" }, 403);
 			}
-			const revision = extractBlameRevision(
+			const revision = await extractBlameRevision(
 				diffOpts.revisions,
 				diffOpts.showRevspecs,
 				diffOpts.showMode,
@@ -1482,13 +1744,16 @@ export function createApp(
 			{ expectedSha256: body.baseHash },
 		);
 		try {
-			for (const anchor of body.anchorUpdates ?? []) {
-				const updated = await store.update(anchor.id, {
-					side: anchor.side ?? "additions",
-					lineNumber: anchor.lineNumber,
-					startLineNumber: anchor.startLineNumber,
-				});
-				if (!updated) throw new Error("Comment no longer exists");
+			if (body.anchorUpdates && body.anchorUpdates.length > 0) {
+				await store.updateAnchors(
+					body.anchorUpdates.map((anchor) => ({
+						id: anchor.id,
+						side: anchor.side ?? "additions",
+						lineNumber: anchor.lineNumber,
+						startLineNumber: anchor.startLineNumber,
+					})),
+				);
+				broadcast("comments", Date.now().toString());
 			}
 		} catch {
 			return c.json(
@@ -1500,6 +1765,7 @@ export function createApp(
 				500,
 			);
 		}
+		invalidateDiffCaches();
 		return c.json({ ok: true, hash: saved.sha256 });
 	});
 
@@ -2350,6 +2616,7 @@ export function createApp(
 			whitespaceChanged = true;
 		}
 		if (whitespaceChanged) {
+			invalidateDiffCaches();
 			broadcast("change", Date.now().toString());
 		}
 		return c.json(settings);
@@ -2376,6 +2643,7 @@ export function createApp(
 		if (typeof body.ignoreAllSpace === "boolean")
 			settingsPatch.ignoreAllSpace = body.ignoreAllSpace;
 		if (Object.keys(settingsPatch).length) saveSettings(settingsPatch);
+		invalidateDiffCaches();
 		broadcast("change", Date.now().toString());
 		return c.json({
 			ignoreSpaceChange: diffOpts.ignoreSpaceChange,
@@ -2461,23 +2729,16 @@ export function createApp(
 	});
 
 	app.put("/api/ui-state", async (c) => {
-		const body = await c.req.json();
-		const current = await uiStateStore.getAll();
-		const merged = { ...current, ...body };
-		for (const key of Object.keys(body)) {
-			if (body[key] === null || body[key] === undefined) {
-				delete merged[key];
-			}
+		const body = await c.req.json().catch(() => null);
+		if (!body || typeof body !== "object" || Array.isArray(body)) {
+			return c.json({ error: "UI state payload must be a JSON object" }, 400);
 		}
-		await uiStateStore.setAll(merged);
+		const merged = await uiStateStore.merge(body as Record<string, any>);
 		return c.json(merged);
 	});
 
 	app.get("/api/viewed", async (c) => {
 		const scope = await currentViewedScope();
-		if (!prMode) {
-			return c.json([...viewedFiles]);
-		}
 		const paths = await viewedStore.list(scope.key, scope.fingerprints);
 		return c.json(paths);
 	});
@@ -2488,10 +2749,7 @@ export function createApp(
 			viewed: boolean;
 		}>();
 		if (!prMode) {
-			if (viewed) viewedFiles.add(filePath);
-			else viewedFiles.delete(filePath);
-			const list = [...viewedFiles];
-			await viewedStore.toggle("local", filePath, viewed);
+			const list = await viewedStore.toggle("local", filePath, viewed);
 			broadcast("viewed", JSON.stringify(list));
 			return c.json({ ok: true });
 		}
@@ -2513,16 +2771,32 @@ export function createApp(
 		const comments = await store.getAll();
 		if (comments.some((comment) => comment.sourceAnchor)) {
 			let current: Awaited<ReturnType<typeof getAgentIndex>>;
-			try {
-				current = await getAgentIndex();
-			} catch (error) {
-				if (!(error instanceof InspectCaptureError)) throw error;
-				// A source-read failure must not hide already persisted feedback.
-				return c.json(comments.map((comment) => ({
-					...comment,
-					sourceFreshness: { status: "unverified", reason: "source_unavailable" },
-					...(comment.sourceAnchor ? { outdated: true } : {}),
-				})));
+			const useCommentsIndexCache = !commentStore;
+			if (
+				useCommentsIndexCache &&
+				commentsIndexCache &&
+				Date.now() - commentsIndexCache.at < COMMENTS_INDEX_CACHE_TTL_MS
+			) {
+				current = commentsIndexCache.index;
+			} else {
+				try {
+					current = await getAgentIndex();
+					if (useCommentsIndexCache) {
+						commentsIndexCache = { index: current, at: Date.now() };
+					}
+				} catch (error) {
+					if (!(error instanceof InspectCaptureError)) throw error;
+					// Transient edits during capture must not flip comments outdated.
+					const inconsistent = error.code === "inconsistent_capture";
+					return c.json(comments.map((comment) => ({
+						...comment,
+						sourceFreshness: {
+							status: "unverified",
+							reason: inconsistent ? "inconsistent_capture" : "source_unavailable",
+						},
+						...(comment.sourceAnchor && !inconsistent ? { outdated: true } : {}),
+					})));
+				}
 			}
 			return c.json(comments.map((comment) => ({
 				...comment,
@@ -2535,6 +2809,7 @@ export function createApp(
 
 	app.post("/api/comments/resolve-all", async (c) => {
 		const resolved = await store.resolveAllOpen();
+		if (resolved > 0) broadcast("comments", Date.now().toString());
 		return c.json({ ok: true, resolved });
 	});
 
@@ -2565,6 +2840,7 @@ export function createApp(
 			...(severity ? { severity } : {}),
 		};
 		const created = await store.add(comment);
+		broadcast("comments", Date.now().toString());
 		return c.json(created, 201);
 	});
 
@@ -2574,6 +2850,7 @@ export function createApp(
 		if (!parsed.success) return c.json(commentValidationError(parsed.error), 400);
 		const updated = await store.update(id, parsed.data);
 		if (!updated) return c.json({ error: "Comment not found" }, 404);
+		broadcast("comments", Date.now().toString());
 		return c.json(updated);
 	});
 
@@ -2595,6 +2872,7 @@ export function createApp(
 		};
 		const updated = await store.addReply(commentId, reply);
 		if (!updated) return c.json({ error: "Comment not found" }, 404);
+		broadcast("comments", Date.now().toString());
 		return c.json(updated);
 	});
 
@@ -2603,6 +2881,7 @@ export function createApp(
 		const replyId = c.req.param("replyId");
 		const updated = await store.removeReply(commentId, replyId);
 		if (!updated) return c.json({ error: "Comment or reply not found" }, 404);
+		broadcast("comments", Date.now().toString());
 		return c.json(updated);
 	});
 
@@ -2613,6 +2892,7 @@ export function createApp(
 		if (!parsed.success) return c.json(commentValidationError(parsed.error), 400);
 		const updated = await store.updateReply(commentId, replyId, parsed.data.body);
 		if (!updated) return c.json({ error: "Comment or reply not found" }, 404);
+		broadcast("comments", Date.now().toString());
 		return c.json(updated);
 	});
 
@@ -2628,14 +2908,53 @@ export function createApp(
 		if (!comment) {
 			return c.json({ error: "Comment not found" }, 404);
 		}
+		if (comment.status !== "open") {
+			return c.json(
+				{ error: "Cannot apply a suggestion from a resolved comment" },
+				409,
+			);
+		}
 
 		const files = getNativeRepositoryFs(repoRoot);
 		const current = await files.read(comment.filePath);
-		const { applySuggestionToContent } = await import(
+		const currentText = current.bytes.toString("utf8");
+		const { applySuggestionToContent, extractTargetLines } = await import(
 			"./lib/apply-suggestion.js"
 		);
+		if (comment.lineContent && comment.lineContent.trim().length > 0) {
+			const targetLines = extractTargetLines(
+				currentText,
+				comment.lineNumber,
+				comment.startLineNumber,
+			);
+			const rawTarget =
+				targetLines === null
+					? null
+					: targetLines.replace(/\r\n/g, "\n").trimEnd();
+			const rawAnchor = comment.lineContent.replace(/\r\n/g, "\n").trimEnd();
+			const anchorSplit = rawAnchor.split("\n");
+			const anchorNonEmpty = anchorSplit.filter((line) => line.length > 0);
+			const strippedAnchor =
+				anchorNonEmpty.length > 0 &&
+				anchorNonEmpty.every((line) => /^[+\- ]/.test(line))
+					? anchorSplit
+							.map((line) => line.replace(/^[+\- ]/, ""))
+							.join("\n")
+							.trimEnd()
+					: null;
+			if (
+				rawTarget === null ||
+				(rawTarget !== rawAnchor &&
+					(strippedAnchor === null || rawTarget !== strippedAnchor))
+			) {
+				return c.json(
+					{ error: "Target lines have changed since this comment was created" },
+					409,
+				);
+			}
+		}
 		const result = applySuggestionToContent({
-			content: current.bytes.toString("utf8"),
+			content: currentText,
 			lineNumber: comment.lineNumber,
 			startLineNumber: comment.startLineNumber,
 			body: comment.body,
@@ -2657,6 +2976,9 @@ export function createApp(
 				500,
 			);
 		}
+		invalidateDiffCaches();
+		broadcast("comments", Date.now().toString());
+		broadcast("change", Date.now().toString());
 		return c.json({ ok: true, replacedLines: result.replacedLines });
 	});
 
@@ -2664,6 +2986,7 @@ export function createApp(
 		const id = c.req.param("id");
 		const removed = await store.remove(id);
 		if (!removed) return c.json({ error: "Comment not found" }, 404);
+		broadcast("comments", Date.now().toString());
 		return c.json({ ok: true });
 	});
 
@@ -2967,110 +3290,222 @@ export function createApp(
 
 	app.post("/api/gh/reviews/:id/submit", async (c) => {
 		if (!prMode) return notInPrMode(c);
-		const session = await prStore.get();
-		if (!session) return notInPrMode(c);
-		const reviewId = Number(c.req.param("id"));
-		if (!Number.isFinite(reviewId))
-			return c.json({ error: "Invalid review id" }, 400);
-		const pending = (session.existingReviews ?? []).find(
-			(review) => review.id === reviewId && review.state === "PENDING",
-		);
-		if (!pending) return c.json({ error: "No pending review with that id" }, 404);
-		const body = (await c.req.json().catch(() => ({}))) as Record<
-			string,
-			unknown
-		>;
-		const event =
-			body.event === "APPROVE" ||
-			body.event === "REQUEST_CHANGES" ||
-			body.event === "COMMENT"
-				? body.event
-				: null;
-		if (!event) {
+		if (submitInFlight) {
 			return c.json(
-				{ error: "event must be APPROVE, REQUEST_CHANGES, or COMMENT" },
-				400,
+				{ error: "A PR review submission is already in flight" },
+				409,
 			);
 		}
-		const note = typeof body.body === "string" ? body.body : undefined;
-		const attachDrafts = body.attachDrafts !== false;
-		const resolved = resolvedFromSession(session);
-		const classified = classifyPrComments(session.comments ?? []);
-		if (attachDrafts) {
-			const inline = expandMultiLineComments(session.comments ?? []);
-			if (inline.length > 0) {
+		const runPendingSubmit = (async () => {
+			const session = await prStore.get();
+			if (!session) {
+				return { status: 404, ok: false, error: "Not in PR mode" };
+			}
+			const reviewId = Number(c.req.param("id"));
+			if (!Number.isFinite(reviewId)) {
+				return { status: 400, ok: false, error: "Invalid review id" };
+			}
+			const pending = (session.existingReviews ?? []).find(
+				(review) => review.id === reviewId && review.state === "PENDING",
+			);
+			if (!pending) {
+				return {
+					status: 404,
+					ok: false,
+					error: "No pending review with that id",
+				};
+			}
+			const body = (await c.req.json().catch(() => ({}))) as Record<
+				string,
+				unknown
+			>;
+			const event =
+				body.event === "APPROVE" ||
+				body.event === "REQUEST_CHANGES" ||
+				body.event === "COMMENT"
+					? body.event
+					: null;
+			if (!event) {
+				return {
+					status: 400,
+					ok: false,
+					error: "event must be APPROVE, REQUEST_CHANGES, or COMMENT",
+				};
+			}
+			const note = typeof body.body === "string" ? body.body : undefined;
+			const attachDrafts = body.attachDrafts !== false;
+			const resolved = resolvedFromSession(session);
+			const fileLevelDrafts = attachDrafts
+				? classifyPrComments(session.comments ?? []).fileLevel
+				: [];
+			const openDrafts = attachDrafts
+				? (session.comments ?? []).filter((comment) => comment.status === "open")
+				: [];
+			const expanded = attachDrafts
+				? expandMultiLineCommentsWithIds(openDrafts)
+				: [];
+			const fileLevelCount = fileLevelDrafts.length;
+			const baseNote =
+				note !== undefined ? note : fileLevelCount > 0 ? (pending.body ?? "") : "";
+			const inlineBodies = expanded.map((item) => item.payload.body);
+			const allBodies = [
+				baseNote,
+				...fileLevelDrafts.map((comment) => formatDraftCommentBody(comment)),
+				...inlineBodies,
+			];
+			const rewrittenAll = await rewriteLocalAttachmentsInBodies(
+				resolved,
+				allBodies,
+			);
+			if (rewrittenAll.error) {
+				return { status: 400, ok: false, error: rewrittenAll.error };
+			}
+			const finalNote = rewrittenAll.bodies[0];
+			const fileLevelBodies = rewrittenAll.bodies.slice(1, 1 + fileLevelCount);
+			const rewrittenInlineBodies = rewrittenAll.bodies.slice(1 + fileLevelCount);
+			const submittedIds = new Set<string>();
+			let failedComments = 0;
+			let failedErrors: Array<{ index: number; error: string }> | undefined;
+			if (attachDrafts && expanded.length > 0) {
+				const attachComments = expanded.map((item, i) => ({
+					...item.payload,
+					body: rewrittenInlineBodies[i] ?? item.payload.body,
+				}));
 				const attached = await addCommentsToPendingReviewViaGh(
 					resolved,
 					reviewId,
-					inline,
+					attachComments,
+					{ reviewNodeId: pending.nodeId },
 				);
+				const attachedIndices =
+					attached.attachedIndexes ??
+					(attached.ok && (attached.failed ?? 0) === 0
+						? expanded.map((_, i) => i)
+						: []);
+				for (const idx of attachedIndices) {
+					const target = expanded[idx];
+					if (target) submittedIds.add(target.commentId);
+				}
+				failedComments = attached.failed ?? 0;
+				failedErrors = attached.failedErrors;
 				if (!attached.ok) {
-					return c.json(
-						{ error: attached.error ?? "Failed to attach draft comments" },
-						502,
-					);
+					if (submittedIds.size > 0) {
+						await prStore.apply((latest) => {
+							if (!latest || !samePrIdentity(latest, session)) return latest;
+							return {
+								...latest,
+								comments: (latest.comments ?? []).filter(
+									(comment) => !submittedIds.has(comment.id),
+								),
+							};
+						});
+					}
+					return {
+						status: 502,
+						ok: false,
+						error: attached.error ?? "Failed to attach draft comments",
+						failedComments,
+						failedErrors,
+					};
 				}
 			}
+			const payload = buildReviewPayload({
+				decision:
+					event === "APPROVE"
+						? "approve"
+						: event === "REQUEST_CHANGES"
+							? "request-changes"
+							: "comment",
+				body: finalNote ?? "",
+				comments: attachDrafts
+					? fileLevelDrafts.map((comment, i) => ({
+							...comment,
+							replies: [],
+							body: fileLevelBodies[i] ?? comment.body,
+						}))
+					: [],
+			});
+			const result = await submitPendingReviewViaGh(
+				resolved,
+				reviewId,
+				event,
+				payload.body,
+			);
+			if (!result.ok) {
+				if (submittedIds.size > 0) {
+					await prStore.apply((latest) => {
+						if (!latest || !samePrIdentity(latest, session)) return latest;
+						return {
+							...latest,
+							comments: (latest.comments ?? []).filter(
+								(comment) => !submittedIds.has(comment.id),
+							),
+						};
+					});
+				}
+				return {
+					status: 502,
+					ok: false,
+					error: result.error ?? "Submit failed",
+				};
+			}
+			if (attachDrafts) {
+				for (const comment of fileLevelDrafts) submittedIds.add(comment.id);
+			}
+			await prStore.apply((latest) => {
+				if (!latest || !samePrIdentity(latest, session)) return latest;
+				const existingReviews = (latest.existingReviews ?? []).map((review) =>
+					review.id === reviewId
+						? {
+								...review,
+								state:
+									event === "APPROVE"
+										? ("APPROVED" as const)
+										: event === "REQUEST_CHANGES"
+											? ("CHANGES_REQUESTED" as const)
+											: ("COMMENTED" as const),
+								body: payload.body !== undefined ? payload.body : review.body,
+								submittedAt: new Date().toISOString(),
+								htmlUrl: result.htmlUrl ?? review.htmlUrl,
+							}
+						: review,
+				);
+				return {
+					...latest,
+					existingReviews,
+					comments: attachDrafts
+						? (latest.comments ?? []).filter(
+								(comment) => !submittedIds.has(comment.id),
+							)
+						: latest.comments,
+				};
+			});
+			return {
+				status: 200,
+				ok: true,
+				reviewId,
+				htmlUrl: result.htmlUrl,
+				failedComments,
+			};
+		})();
+		submitInFlight = { key: null, promise: runPendingSubmit };
+		try {
+			const out = await runPendingSubmit;
+			const { status, ...rest } = out;
+			return c.json(rest, status as 200 | 400 | 404 | 409 | 502);
+		} finally {
+			if (submitInFlight?.promise === runPendingSubmit) submitInFlight = null;
 		}
-		const payload = buildReviewPayload({
-			decision:
-				event === "APPROVE"
-					? "approve"
-					: event === "REQUEST_CHANGES"
-						? "request-changes"
-						: "comment",
-			body: note ?? "",
-			comments: attachDrafts ? classified.fileLevel : [],
-		});
-		const result = await submitPendingReviewViaGh(
-			resolved,
-			reviewId,
-			event,
-			payload.body,
-		);
-		if (!result.ok)
-			return c.json({ error: result.error ?? "Submit failed" }, 502);
-		const existingReviews = (session.existingReviews ?? []).map((review) =>
-			review.id === reviewId
-				? {
-						...review,
-						state:
-							event === "APPROVE"
-								? ("APPROVED" as const)
-								: event === "REQUEST_CHANGES"
-									? ("CHANGES_REQUESTED" as const)
-									: ("COMMENTED" as const),
-						body: note ?? review.body,
-						submittedAt: new Date().toISOString(),
-						htmlUrl: result.htmlUrl ?? review.htmlUrl,
-					}
-				: review,
-		);
-		const submittedIds = new Set(
-			attachDrafts
-				? [...classified.inline, ...classified.fileLevel].map(
-						(comment) => comment.id,
-					)
-				: [],
-		);
-		await prStore.apply((latest) =>
-			latest
-				? {
-						...latest,
-						existingReviews,
-						comments: attachDrafts
-							? (latest.comments ?? []).filter(
-									(comment) => !submittedIds.has(comment.id),
-								)
-							: latest.comments,
-					}
-				: null,
-		);
-		return c.json({ ok: true, reviewId, htmlUrl: result.htmlUrl });
 	});
 
 	app.delete("/api/gh/reviews/:id", async (c) => {
 		if (!prMode) return notInPrMode(c);
+		if (submitInFlight) {
+			return c.json(
+				{ error: "A PR review submission is already in flight" },
+				409,
+			);
+		}
 		const session = await prStore.get();
 		if (!session) return notInPrMode(c);
 		const reviewId = Number(c.req.param("id"));
@@ -3101,6 +3536,12 @@ export function createApp(
 	/** Attach local draft comments onto an existing PENDING GitHub review. */
 	app.post("/api/gh/reviews/:id/comments", async (c) => {
 		if (!prMode) return notInPrMode(c);
+		if (submitInFlight) {
+			return c.json(
+				{ error: "A PR review submission is already in flight" },
+				409,
+			);
+		}
 		const session = await prStore.get();
 		if (!session) return notInPrMode(c);
 		const reviewId = Number(c.req.param("id"));
@@ -3108,32 +3549,60 @@ export function createApp(
 			return c.json({ error: "Invalid review id" }, 400);
 		const pending = findPendingReview(session.existingReviews, reviewId);
 		if (!pending) return c.json({ error: "No pending review with that id" }, 404);
-		const inline = expandMultiLineComments(session.comments ?? []);
-		if (inline.length === 0) {
+		const expanded = expandMultiLineCommentsWithIds(session.comments ?? []);
+		if (expanded.length === 0) {
 			return c.json({ ok: true, reviewId, attached: 0, failed: 0 });
 		}
+		const resolved = resolvedFromSession(session);
+		const rewritten = await rewriteLocalAttachmentsInBodies(
+			resolved,
+			expanded.map((item) => item.payload.body),
+		);
+		if (rewritten.error) {
+			return c.json({ error: rewritten.error }, 400);
+		}
 		const result = await addCommentsToPendingReviewViaGh(
-			resolvedFromSession(session),
+			resolved,
 			reviewId,
-			inline,
+			expanded.map((item, i) => ({
+				...item.payload,
+				body: rewritten.bodies[i] ?? item.payload.body,
+			})),
+			{ reviewNodeId: pending.nodeId },
 		);
-		if (!result.ok)
-			return c.json({ error: result.error ?? "Resume failed" }, 502);
-		const attachedIds = new Set(
-			(session.comments ?? [])
-				.filter((comment) => comment.status === "open" && comment.lineNumber !== 0)
-				.map((comment) => comment.id),
-		);
-		await prStore.apply((latest) =>
-			latest
-				? {
-						...latest,
-						comments: (latest.comments ?? []).filter(
-							(comment) => !attachedIds.has(comment.id),
-						),
-					}
-				: null,
-		);
+		const attachedIds = new Set<string>();
+		const attachedIndices =
+			result.attachedIndexes ??
+			(result.ok && (result.failed ?? 0) === 0
+				? expanded.map((_, i) => i)
+				: []);
+		for (const idx of attachedIndices) {
+			const target = expanded[idx];
+			if (target) attachedIds.add(target.commentId);
+		}
+		if (attachedIds.size > 0) {
+			await prStore.apply((latest) =>
+				latest && samePrIdentity(latest, session)
+					? {
+							...latest,
+							comments: (latest.comments ?? []).filter(
+								(comment) => !attachedIds.has(comment.id),
+							),
+						}
+					: latest,
+			);
+		}
+		if (!result.ok) {
+			return c.json(
+				{
+					error: result.error ?? "Resume failed",
+					attached: result.attached,
+					failed: result.failed,
+					failedErrors: result.failedErrors,
+				},
+				502,
+			);
+		}
 		return c.json({
 			ok: true,
 			reviewId,
@@ -3159,12 +3628,26 @@ export function createApp(
 	 * (a real delete). Optimistic ids that do show up are confirmed and pruned
 	 * from the pending list.
 	 */
+	const OPTIMISTIC_REPLY_TTL_MS = 120_000;
 	const mergeFreshWithLocalOptimistic = (
 		fresh: PrExistingComment[],
 		current: PrExistingComment[] | undefined,
 		pendingIds: number[],
-	): { existingComments: PrExistingComment[]; remainingPending: number[] } => {
-		const pending = new Set(pendingIds);
+		pendingTimestamps?: Record<number, number>,
+		threadStateUnavailable?: boolean,
+	): {
+		existingComments: PrExistingComment[];
+		remainingPending: number[];
+		remainingTimestamps: Record<number, number>;
+	} => {
+		const now = Date.now();
+		const pending = new Set<number>();
+		const remainingTimestamps: Record<number, number> = {};
+		for (const id of pendingIds) {
+			const ts = pendingTimestamps?.[id];
+			if (ts !== undefined && now - ts > OPTIMISTIC_REPLY_TTL_MS) continue;
+			pending.add(id);
+		}
 		const localById = new Map<number, PrExistingComment>();
 		for (const c of current ?? []) localById.set(c.id, c);
 		const remainingPending: number[] = [];
@@ -3179,85 +3662,144 @@ export function createApp(
 				for (const r of local.replies) {
 					if (freshReplyIds.has(r.id)) continue;
 					if (pending.has(r.id)) {
-						// Local optimistic copy — GitHub hasn't returned it yet. Keep it so
-						// the UI doesn't see the reply disappear between syncs.
 						preserved.push(r);
-						// Keep tracking it until a fresh fetch confirms it.
 						remainingPending.push(r.id);
+						remainingTimestamps[r.id] = pendingTimestamps?.[r.id] ?? now;
 					}
-					// Otherwise this is a reply GitHub has dropped (real delete). Let it go.
 				}
 			}
-			if (preserved.length === 0) return freshTop;
-			// Reply ordering: GitHub's listing is already chronological; preserve that
-			// and append optimistic replies (their createdAt is recent) at the end.
-			const replies = [...freshTop.replies, ...preserved];
-			return { ...freshTop, replies };
+			let mergedTop = freshTop;
+			if (
+				threadStateUnavailable &&
+				freshTop.isResolved === undefined &&
+				local.isResolved !== undefined
+			) {
+				mergedTop = {
+					...mergedTop,
+					isResolved: local.isResolved,
+					...(mergedTop.threadId === undefined && local.threadId !== undefined
+						? { threadId: local.threadId }
+						: {}),
+					...(mergedTop.viewerCanResolve === undefined &&
+					local.viewerCanResolve !== undefined
+						? { viewerCanResolve: local.viewerCanResolve }
+						: {}),
+					...(mergedTop.viewerCanUnresolve === undefined &&
+					local.viewerCanUnresolve !== undefined
+						? { viewerCanUnresolve: local.viewerCanUnresolve }
+						: {}),
+					...(mergedTop.viewerDidAuthor === undefined &&
+					local.viewerDidAuthor !== undefined
+						? { viewerDidAuthor: local.viewerDidAuthor }
+						: {}),
+				};
+			}
+			if (preserved.length === 0) return mergedTop;
+			return { ...mergedTop, replies: [...mergedTop.replies, ...preserved] };
 		});
-		return { existingComments, remainingPending };
+		return { existingComments, remainingPending, remainingTimestamps };
 	};
 
 	const syncExistingPrReviewData = async (
 		session: NonNullable<Awaited<ReturnType<PrSessionStore["get"]>>>,
 	) => {
 		const resolved = resolvedFromSession(session);
-		let existingReviews = await fetchExistingReviewsViaGh(resolved);
-		const optimisticReview =
-			session.submittedReviewId == null
-				? undefined
-				: session.existingReviews?.find(
-						(review) => review.id === session.submittedReviewId,
-					);
-		if (
-			optimisticReview &&
-			!existingReviews.some((review) => review.id === optimisticReview.id) &&
-			session.submittedAt != null &&
-			Date.now() - session.submittedAt < 120_000
-		) {
-			existingReviews = [optimisticReview, ...existingReviews];
-		}
-		const freshExistingComments = await fetchExistingCommentsViaGh(
-			resolved,
-			existingReviews,
-		);
-		// Re-read the session right before writing. Optimistic merges from the
-		// reply endpoint (or draft writes) that landed during the slow GitHub
-		// fetch above must not be silently overwritten. The draft `comments`
-		// filter and any optimistic reviews come from this current snapshot.
-		const current = (await prStore.get()) ?? session;
-		const { existingComments, remainingPending } = mergeFreshWithLocalOptimistic(
-			freshExistingComments,
-			current.existingComments,
-			current.pendingOptimisticReplyIds ?? [],
-		);
-		const comments = current.submittedAt
-			? (current.comments ?? []).filter(
-					(comment) => comment.createdAt > current.submittedAt!,
-				)
-			: current.comments;
-		let issueComments = current.issueComments ?? [];
-		let timelineEvents = current.timelineEvents ?? [];
+		let freshReviews: PrExistingReview[] | undefined;
+		let reviewsError: unknown;
 		try {
-			const convo = await fetchPrConversationViaGh(resolved);
-			issueComments = convo.issueComments;
-			timelineEvents = convo.timelineEvents;
-		} catch {
-			// Keep last-known conversation on a timeline fetch outage.
+			freshReviews = await fetchExistingReviewsViaGh(resolved);
+		} catch (err) {
+			reviewsError = err;
+			// Keep last-known reviews on transient GitHub error.
 		}
-		const next = {
-			...current,
-			comments,
-			existingComments,
-			existingReviews,
-			issueComments,
-			timelineEvents,
-			syncedAt: Date.now(),
-		};
-		if (remainingPending.length > 0)
-			next.pendingOptimisticReplyIds = remainingPending;
-		else delete next.pendingOptimisticReplyIds;
-		await prStore.set(next);
-		return next;
+		let freshComments: PrExistingComment[] | undefined;
+		let threadStateUnavailable: boolean | undefined;
+		let commentsError: unknown;
+		try {
+			const detailed = await fetchExistingCommentsViaGhDetailed(
+				resolved,
+				freshReviews ?? session.existingReviews,
+			);
+			freshComments = detailed.comments;
+			threadStateUnavailable = detailed.threadStateUnavailable;
+		} catch (err) {
+			commentsError = err;
+			// Keep last-known comments on transient GitHub error.
+		}
+		let convo: Awaited<ReturnType<typeof fetchPrConversationViaGh>> | undefined;
+		try {
+			convo = await fetchPrConversationViaGh(resolved);
+		} catch {
+			// Keep last-known conversation on transient GitHub error.
+		}
+		const updated = await prStore.apply((current) => {
+			if (!current || !samePrIdentity(current, session)) return current;
+			let existingReviews = freshReviews ?? current.existingReviews ?? [];
+			if (freshReviews) {
+				const optimisticReview =
+					current.submittedReviewId == null
+						? undefined
+						: current.existingReviews?.find(
+								(review) => review.id === current.submittedReviewId,
+							);
+				if (
+					optimisticReview &&
+					!existingReviews.some((review) => review.id === optimisticReview.id) &&
+					current.submittedAt != null &&
+					Date.now() - current.submittedAt < 120_000
+				) {
+					existingReviews = [optimisticReview, ...existingReviews];
+				}
+			}
+			let existingComments = current.existingComments ?? [];
+			let remainingPending = current.pendingOptimisticReplyIds ?? [];
+			let remainingTimestamps = current.pendingOptimisticReplyTimestamps ?? {};
+			if (freshComments !== undefined) {
+				const merged = mergeFreshWithLocalOptimistic(
+					freshComments,
+					current.existingComments,
+					current.pendingOptimisticReplyIds ?? [],
+					current.pendingOptimisticReplyTimestamps,
+					threadStateUnavailable,
+				);
+				existingComments = merged.existingComments;
+				remainingPending = merged.remainingPending;
+				remainingTimestamps = merged.remainingTimestamps;
+			}
+			const next: PrSession = {
+				...current,
+				existingComments,
+				existingReviews,
+				issueComments:
+					convo?.issueComments !== undefined
+						? convo.issueComments
+						: (current.issueComments ?? []),
+				timelineEvents:
+					convo?.timelineEvents !== undefined
+						? convo.timelineEvents
+						: (current.timelineEvents ?? []),
+				...(convo?.timelineTruncated !== undefined
+					? { timelineTruncated: convo.timelineTruncated }
+					: {}),
+				...(threadStateUnavailable !== undefined
+					? { threadStateUnavailable }
+					: {}),
+				syncedAt: Date.now(),
+			};
+			if (remainingPending.length > 0) {
+				next.pendingOptimisticReplyIds = remainingPending;
+				next.pendingOptimisticReplyTimestamps = remainingTimestamps;
+			} else {
+				delete next.pendingOptimisticReplyIds;
+				delete next.pendingOptimisticReplyTimestamps;
+			}
+			return next;
+		});
+		const finalSession = updated ?? session;
+		return Object.assign(finalSession, {
+			_reviewsError: reviewsError,
+			_commentsError: commentsError,
+		});
 	};
 
 	/** Lightweight bidirectional comment sync (without re-fetching the whole diff). */
@@ -3267,6 +3809,20 @@ export function createApp(
 		if (!session) return notInPrMode(c);
 		try {
 			const next = await syncExistingPrReviewData(session);
+			if (next._commentsError) {
+				const errMsg =
+					next._commentsError instanceof Error
+						? next._commentsError.message
+						: String(next._commentsError);
+				return c.json(
+					{
+						error: errMsg || "Failed to sync GitHub comments",
+						count: next.existingComments.length,
+						preserved: true,
+					},
+					502,
+				);
+			}
 			return c.json({ ok: true, count: next.existingComments.length });
 		} catch (error: any) {
 			return c.json(
@@ -3284,11 +3840,33 @@ export function createApp(
 		try {
 			const refreshed = await refreshPrSession(session);
 			const next = await prStore.apply((current) => {
-				const drafts = current?.comments ?? refreshed.comments;
-				const comments = refreshed.submittedAt
-					? drafts.filter((comment) => comment.createdAt > refreshed.submittedAt!)
-					: drafts;
-				return { ...refreshed, comments };
+				if (!current || !samePrIdentity(current, refreshed)) return current;
+				const merged = mergeFreshWithLocalOptimistic(
+					refreshed.existingComments ?? [],
+					current.existingComments,
+					current.pendingOptimisticReplyIds ?? [],
+					current.pendingOptimisticReplyTimestamps,
+					refreshed.threadStateUnavailable,
+				);
+				const out: PrSession = {
+					...refreshed,
+					comments: current.comments ?? refreshed.comments ?? [],
+					reviewBody: current.reviewBody,
+					reviewDecision: current.reviewDecision,
+					publication: current.publication,
+					submittedAt: current.submittedAt,
+					submittedReviewId: current.submittedReviewId,
+					submittedReviewUrl: current.submittedReviewUrl,
+					existingComments: merged.existingComments,
+				};
+				if (merged.remainingPending.length > 0) {
+					out.pendingOptimisticReplyIds = merged.remainingPending;
+					out.pendingOptimisticReplyTimestamps = merged.remainingTimestamps;
+				} else {
+					delete out.pendingOptimisticReplyIds;
+					delete out.pendingOptimisticReplyTimestamps;
+				}
+				return out;
 			});
 			const persisted = next ?? refreshed;
 			const viewed = await viewedStore.reconcile(
@@ -3329,7 +3907,7 @@ export function createApp(
 					checks: [],
 					summary: null,
 				},
-				500,
+				502,
 			);
 		}
 	});
@@ -3365,23 +3943,31 @@ export function createApp(
 			// optimistic update lands even if callers ever use a reply id.
 			const reply = result.reply;
 			if (reply) {
-				const existingComments = session.existingComments.map((comment) =>
-					comment.id === id || comment.replies.some((r) => r.id === id)
-						? { ...comment, replies: [...comment.replies, reply] }
-						: comment,
-				);
-				// Track the new reply id so the next `syncExistingPrReviewData`
-				// preserves it across the GitHub propagation window (otherwise the
-				// fresh GitHub fetch wouldn't yet include it and would clobber the
-				// optimistic copy — making the reply "disappear" in the UI).
-				const pendingOptimisticReplyIds = [
-					...(session.pendingOptimisticReplyIds ?? []),
-					...(typeof result.id === "number" ? [result.id] : []),
-				];
-				await prStore.set({
-					...session,
-					existingComments,
-					pendingOptimisticReplyIds,
+				await prStore.apply((latest) => {
+					if (!latest || !samePrIdentity(latest, session)) return latest;
+					const existingComments = (latest.existingComments ?? []).map((comment) =>
+						comment.id === id || comment.replies.some((r) => r.id === id)
+							? { ...comment, replies: [...comment.replies, reply] }
+							: comment,
+					);
+					const pendingOptimisticReplyIds =
+						typeof result.id === "number"
+							? [...new Set([...(latest.pendingOptimisticReplyIds ?? []), result.id])]
+							: latest.pendingOptimisticReplyIds;
+					const pendingOptimisticReplyTimestamps =
+						typeof result.id === "number"
+							? {
+									...(latest.pendingOptimisticReplyTimestamps ?? {}),
+									[result.id]: Date.now(),
+								}
+							: latest.pendingOptimisticReplyTimestamps;
+					return {
+						...latest,
+						existingComments,
+						...(pendingOptimisticReplyIds && pendingOptimisticReplyIds.length > 0
+							? { pendingOptimisticReplyIds, pendingOptimisticReplyTimestamps }
+							: {}),
+					};
 				});
 			}
 			return c.json({ ok: true, id: result.id, reply });
@@ -3406,6 +3992,24 @@ export function createApp(
 			body: text,
 		});
 		if (!result.ok) return c.json({ error: result.error ?? "Edit failed" }, 502);
+		await prStore.apply((latest) => {
+			if (!latest || !samePrIdentity(latest, session)) return latest;
+			return {
+				...latest,
+				existingComments: (latest.existingComments ?? []).map((top) => {
+					if (top.id === id) return { ...top, body: text };
+					if (top.replies.some((reply) => reply.id === id)) {
+						return {
+							...top,
+							replies: top.replies.map((reply) =>
+								reply.id === id ? { ...reply, body: text } : reply,
+							),
+						};
+					}
+					return top;
+				}),
+			};
+		});
 		const next = await syncExistingPrReviewData(session);
 		return c.json({ ok: true, existingComments: next.existingComments });
 	});
@@ -3423,6 +4027,31 @@ export function createApp(
 		});
 		if (!result.ok)
 			return c.json({ error: result.error ?? "Delete failed" }, 502);
+		await prStore.apply((latest) => {
+			if (!latest || !samePrIdentity(latest, session)) return latest;
+			const remainingPending = (latest.pendingOptimisticReplyIds ?? []).filter(
+				(pid) => pid !== id,
+			);
+			const remainingTimestamps = {
+				...(latest.pendingOptimisticReplyTimestamps ?? {}),
+			};
+			delete remainingTimestamps[id];
+			const existingComments = (latest.existingComments ?? [])
+				.filter((top) => top.id !== id)
+				.map((top) => ({
+					...top,
+					replies: top.replies.filter((reply) => reply.id !== id),
+				}));
+			const out: PrSession = { ...latest, existingComments };
+			if (remainingPending.length > 0) {
+				out.pendingOptimisticReplyIds = remainingPending;
+				out.pendingOptimisticReplyTimestamps = remainingTimestamps;
+			} else {
+				delete out.pendingOptimisticReplyIds;
+				delete out.pendingOptimisticReplyTimestamps;
+			}
+			return out;
+		});
 		const next = await syncExistingPrReviewData(session);
 		return c.json({ ok: true, existingComments: next.existingComments });
 	});
@@ -3432,10 +4061,41 @@ export function createApp(
 		const session = await prStore.get();
 		if (!session) return notInPrMode(c);
 		const commentId = Number(c.req.param("id"));
-		const comment = (session.existingComments ?? []).find(
-			(item) => item.id === commentId,
-		);
-		if (!comment) return c.json({ error: "Comment not found" }, 404);
+		let target:
+			| {
+					path: string;
+					body: string;
+					line: number | null;
+					startLine?: number | null;
+					side: "LEFT" | "RIGHT" | null;
+					isOutdated?: boolean;
+			  }
+			| undefined;
+		for (const item of session.existingComments ?? []) {
+			if (item.id === commentId) {
+				target = item;
+				break;
+			}
+			const reply = item.replies.find((r) => r.id === commentId);
+			if (reply) {
+				target = {
+					path: item.path,
+					body: reply.body,
+					line: item.line,
+					startLine: item.startLine,
+					side: item.side,
+					isOutdated: item.isOutdated,
+				};
+				break;
+			}
+		}
+		if (!target) return c.json({ error: "Comment not found" }, 404);
+		if (target.isOutdated) {
+			return c.json(
+				{ error: "Cannot apply a suggestion from an outdated comment" },
+				409,
+			);
+		}
 		const body = (await c.req.json().catch(() => ({}))) as {
 			expectedHeadSha?: string;
 			dryRun?: boolean;
@@ -3463,17 +4123,17 @@ export function createApp(
 			return c.json({
 				ok: true,
 				dryRun: true,
-				path: comment.path,
+				path: target.path,
 				expectedHeadSha,
 			});
 		}
 		const result = await applyPrSuggestionViaGh({
 			resolved: resolvedFromSession(session),
-			path: comment.path,
-			body: comment.body,
-			line: comment.line ?? 0,
-			startLine: comment.startLine,
-			side: comment.side,
+			path: target.path,
+			body: target.body,
+			line: target.line ?? 0,
+			startLine: target.startLine,
+			side: target.side,
 			expectedHeadSha,
 			headRefName: session.headRefName,
 			headOwner: session.headOwner,
@@ -3483,7 +4143,14 @@ export function createApp(
 			const status = /moved|mismatch|409/i.test(result.error ?? "") ? 409 : 502;
 			return c.json({ error: result.error ?? "Apply failed" }, status);
 		}
-		return c.json({ ok: true, sha: result.sha, path: comment.path });
+		if (result.sha) {
+			await prStore.apply((latest) =>
+				latest && samePrIdentity(latest, session)
+					? { ...latest, headSha: result.sha! }
+					: latest,
+			);
+		}
+		return c.json({ ok: true, sha: result.sha, path: target.path });
 	});
 
 	/** Resolve or reopen a published GitHub review thread. */
@@ -3517,18 +4184,28 @@ export function createApp(
 			return c.json({ error: "ref is required" }, 400);
 		}
 		try {
-			// Build via gh.
+			// Preserve previously saved drafts/review notes when switching back to a PR.
+			const cwdRepo = await detectCwdRepo();
+			const resolved = parsePrRef(ref, cwdRepo ?? undefined);
+			const saved = await prStore.getFor(resolved);
 			const session = await buildPrSession(ref);
-			await prStore.set(session);
-			// Re-resolve in case the user wanted the current cwd's owner for a bare number
-			// (already done inside buildPrSession).
+			const merged: PrSession = saved
+				? {
+						...session,
+						comments: saved.comments ?? [],
+						reviewBody: saved.reviewBody,
+						reviewDecision: saved.reviewDecision,
+						publication: saved.publication,
+					}
+				: session;
+			await prStore.set(merged);
 			return c.json({
 				ok: true,
-				ref: session.ref,
-				owner: session.owner,
-				repo: session.repo,
-				pullNumber: session.pullNumber,
-				url: session.url,
+				ref: merged.ref,
+				owner: merged.owner,
+				repo: merged.repo,
+				pullNumber: merged.pullNumber,
+				url: merged.url,
 			});
 		} catch (err: any) {
 			return c.json(
@@ -3555,20 +4232,27 @@ export function createApp(
 				body: body.body ?? session.body ?? "",
 			});
 		}
-		const result = await updatePrMetadataViaGh(resolvedFromSession(session), {
+		const resolved = resolvedFromSession(session);
+		let nextBody = body.body;
+		if (typeof nextBody === "string") {
+			const rewritten = await rewriteLocalAttachmentsInBodies(resolved, [nextBody]);
+			if (rewritten.error) return c.json({ error: rewritten.error }, 400);
+			nextBody = rewritten.bodies[0] ?? nextBody;
+		}
+		const result = await updatePrMetadataViaGh(resolved, {
 			title: body.title,
-			body: body.body,
+			body: nextBody,
 		});
 		if (!result.ok)
 			return c.json({ error: result.error ?? "Update failed" }, 502);
 		const next = await prStore.apply((latest) =>
-			latest
+			latest && samePrIdentity(latest, session)
 				? {
 						...latest,
 						...(typeof body.title === "string" ? { title: body.title } : {}),
-						...(typeof body.body === "string" ? { body: body.body } : {}),
+						...(typeof nextBody === "string" ? { body: nextBody } : {}),
 					}
-				: null,
+				: latest,
 		);
 		return c.json({
 			ok: true,
@@ -3632,7 +4316,52 @@ export function createApp(
 				409,
 			);
 		}
-		const blocked = mergeBlockedReason(session);
+		let effectiveSession = session;
+		let blocked = mergeBlockedReason(effectiveSession);
+		if (blocked) {
+			try {
+				const fresh = await refreshPrSession(session);
+				await prStore.apply((latest) => {
+					if (!latest || !samePrIdentity(latest, fresh)) return latest;
+					const merged = mergeFreshWithLocalOptimistic(
+						fresh.existingComments ?? [],
+						latest.existingComments,
+						latest.pendingOptimisticReplyIds ?? [],
+						latest.pendingOptimisticReplyTimestamps,
+						fresh.threadStateUnavailable,
+					);
+					const out: PrSession = {
+						...fresh,
+						comments: latest.comments ?? [],
+						reviewBody: latest.reviewBody,
+						reviewDecision: latest.reviewDecision,
+						publication: latest.publication,
+						existingComments: merged.existingComments,
+					};
+					if (merged.remainingPending.length > 0) {
+						out.pendingOptimisticReplyIds = merged.remainingPending;
+						out.pendingOptimisticReplyTimestamps = merged.remainingTimestamps;
+					} else {
+						delete out.pendingOptimisticReplyIds;
+						delete out.pendingOptimisticReplyTimestamps;
+					}
+					return out;
+				});
+				effectiveSession = fresh;
+				if (expectedHeadSha !== effectiveSession.headSha) {
+					return c.json(
+						{
+							error: "expectedHeadSha does not match the current PR head",
+							headSha: effectiveSession.headSha,
+						},
+						409,
+					);
+				}
+				blocked = mergeBlockedReason(effectiveSession);
+			} catch {
+				// Keep cached block decision if fresh check failed.
+			}
+		}
 		if (blocked) return c.json({ error: blocked }, 409);
 		if (body.dryRun === true) {
 			return c.json({
@@ -3666,28 +4395,21 @@ export function createApp(
 
 	app.post("/api/gh/pr-session/comments", async (c) => {
 		if (!prMode) return notInPrMode(c);
-		const body = await c.req.json();
+		const raw = await readCommentJson(c);
+		const parsed = createReviewCommentSchema.safeParse(raw);
+		if (!parsed.success) return c.json(commentValidationError(parsed.error), 400);
 		const session = await prStore.get();
 		if (!session) return notInPrMode(c);
-		const severityRaw = body.severity as string | undefined;
-		const severity =
-			severityRaw === "blocking" ||
-			severityRaw === "nit" ||
-			severityRaw === "question" ||
-			severityRaw === "praise" ||
-			severityRaw === "none"
-				? severityRaw === "none"
-					? undefined
-					: severityRaw
-				: undefined;
+		const data = parsed.data;
+		const severity = data.severity === "none" ? undefined : data.severity;
 		const comment: ReviewComment = {
 			id: crypto.randomUUID(),
-			filePath: body.filePath,
-			side: body.side,
-			lineNumber: body.lineNumber,
-			startLineNumber: body.startLineNumber,
-			lineContent: body.lineContent,
-			body: body.body,
+			filePath: data.filePath,
+			side: data.side,
+			lineNumber: data.lineNumber,
+			startLineNumber: data.startLineNumber,
+			lineContent: data.lineContent,
+			body: data.body,
 			status: "open",
 			createdAt: Date.now(),
 			replies: [],
@@ -3707,16 +4429,25 @@ export function createApp(
 	app.put("/api/gh/pr-session/comments/:id", async (c) => {
 		if (!prMode) return notInPrMode(c);
 		const id = c.req.param("id");
-		const { body, status } = await c.req.json();
-		const session = await prStore.get();
-		if (!session) return notInPrMode(c);
-		const comments = (session.comments ?? []).map((cm) =>
-			cm.id === id
-				? { ...cm, body: body ?? cm.body, status: status ?? cm.status }
-				: cm,
-		);
-		await prStore.set({ ...session, comments });
-		const updated = comments.find((cm) => cm.id === id) ?? null;
+		const parsed = updateReviewCommentSchema.safeParse(await readCommentJson(c));
+		if (!parsed.success) return c.json(commentValidationError(parsed.error), 400);
+		let updated: ReviewComment | null = null;
+		const next = await prStore.apply((current) => {
+			if (!current) return null;
+			const list = current.comments ?? [];
+			if (!list.some((cm) => cm.id === id)) return current;
+			const comments = list.map((cm) => {
+				if (cm.id !== id) return cm;
+				updated = {
+					...cm,
+					body: parsed.data.body ?? cm.body,
+					status: parsed.data.status ?? cm.status,
+				};
+				return updated;
+			});
+			return { ...current, comments };
+		});
+		if (!next) return notInPrMode(c);
 		if (!updated) return c.json({ error: "Comment not found" }, 404);
 		return c.json(updated);
 	});
@@ -3724,37 +4455,49 @@ export function createApp(
 	app.delete("/api/gh/pr-session/comments/:id", async (c) => {
 		if (!prMode) return notInPrMode(c);
 		const id = c.req.param("id");
-		const session = await prStore.get();
-		if (!session) return notInPrMode(c);
-		const comments = (session.comments ?? []).filter((cm) => cm.id !== id);
-		await prStore.set({ ...session, comments });
+		let removed = false;
+		const next = await prStore.apply((current) => {
+			if (!current) return null;
+			const list = current.comments ?? [];
+			const filtered = list.filter((cm) => cm.id !== id);
+			if (filtered.length === list.length) return current;
+			removed = true;
+			return { ...current, comments: filtered };
+		});
+		if (!next) return notInPrMode(c);
+		if (!removed) return c.json({ error: "Comment not found" }, 404);
 		return c.json({ ok: true });
 	});
 
 	app.post("/api/gh/pr-session/comments/:id/replies", async (c) => {
 		if (!prMode) return notInPrMode(c);
 		const id = c.req.param("id");
-		const { body, role, model } = await c.req.json();
-		const text = typeof body === "string" ? body.trim() : "";
-		if (!text) return c.json({ error: "body is required" }, 400);
-		const session = await prStore.get();
-		if (!session) return notInPrMode(c);
-		if (!(session.comments ?? []).some((cm) => cm.id === id)) {
-			return c.json({ error: "Comment not found" }, 404);
-		}
-		const comments = (session.comments ?? []).map((cm) => {
-			if (cm.id !== id) return cm;
-			const reply = {
-				id: crypto.randomUUID(),
-				body: text,
-				createdAt: Date.now(),
-				role: role || (model ? "agent" : "user"),
-				model: model || undefined,
-			};
-			return { ...cm, replies: [...(cm.replies ?? []), reply] };
+		const parsed = createCommentReplySchema.safeParse(await readCommentJson(c));
+		if (!parsed.success) return c.json(commentValidationError(parsed.error), 400);
+		const { body: rawText, role, model } = parsed.data;
+		const text = rawText.trim();
+		let updatedComment: ReviewComment | null = null;
+		const next = await prStore.apply((current) => {
+			if (!current) return null;
+			const list = current.comments ?? [];
+			if (!list.some((cm) => cm.id === id)) return current;
+			const comments = list.map((cm) => {
+				if (cm.id !== id) return cm;
+				const reply = {
+					id: crypto.randomUUID(),
+					body: text,
+					createdAt: Date.now(),
+					role: role || (model ? "agent" : "user"),
+					model: model || undefined,
+				};
+				updatedComment = { ...cm, replies: [...(cm.replies ?? []), reply] };
+				return updatedComment;
+			});
+			return { ...current, comments };
 		});
-		await prStore.set({ ...session, comments });
-		return c.json(comments.find((cm) => cm.id === id));
+		if (!next) return notInPrMode(c);
+		if (!updatedComment) return c.json({ error: "Comment not found" }, 404);
+		return c.json(updatedComment);
 	});
 
 	/** Submit the current PR session's review (new comments + verdict + body) to GitHub. */
@@ -3795,7 +4538,8 @@ export function createApp(
 			);
 			const resolved = resolvedFromSession(session);
 			const comments = session.comments ?? [];
-			const bodies = [generalBody, ...comments.map((c) => c.body ?? "")];
+			const formattedBodies = comments.map((c) => formatDraftCommentBody(c));
+			const bodies = [generalBody, ...formattedBodies];
 			const rewritten = await rewriteLocalAttachmentsInBodies(resolved, bodies, {
 				dryRun: true,
 			});
@@ -3808,7 +4552,8 @@ export function createApp(
 				body: body ?? generalBody,
 				comments: comments.map((c, i) => ({
 					...c,
-					body: commentBodies[i] ?? c.body,
+					replies: [],
+					body: commentBodies[i] ?? formattedBodies[i],
 				})),
 				commitId: session.headSha,
 			});
@@ -3822,55 +4567,113 @@ export function createApp(
 			});
 		}
 
-		if (!submitInFlight) {
-			submitInFlight = (async () => {
-				const current = (await prStore.get()) ?? session;
-				const pendingReviewIdRaw = body.pendingReviewId;
-				const pendingReviewId =
-					typeof pendingReviewIdRaw === "number"
-						? pendingReviewIdRaw
-						: findPendingReview(current.existingReviews)?.id;
-				const submittedIds = new Set(
-					(current.comments ?? []).map((comment) => comment.id),
-				);
-				const publicationDecision = decision as PrDecision;
-				await prStore.apply((latest) => {
-					if (!latest) return null;
-					return {
-						...latest,
-						reviewBody: generalBody,
-						reviewDecision: publicationDecision,
-						publication: {
-							state: "sending",
-							decision: publicationDecision,
-							body: generalBody,
-							updatedAt: Date.now(),
-							headSha: latest.headSha,
-						},
-					};
-				});
-				const result = await githubSubmitReview({
-					resolved: resolvedFromSession(current),
-					decision: publicationDecision,
-					body: generalBody,
-					comments: current.comments ?? [],
-					commitId: current.headSha,
-					pendingReviewId,
-				});
+		const idempotencyKey =
+			typeof body.idempotencyKey === "string" && body.idempotencyKey.trim()
+				? body.idempotencyKey.trim()
+				: null;
+		if (submitInFlight) {
+			if (idempotencyKey && submitInFlight.key === idempotencyKey) {
+				const coalesced = await submitInFlight.promise;
+				const { status, ...payload } = coalesced;
+				return c.json(payload, status as 200 | 409 | 422 | 502);
+			}
+			return c.json(
+				{ error: "A PR review submission is already in flight" },
+				409,
+			);
+		}
 
-				if (result.ok) {
-					let existingComments = current.existingComments;
-					let existingReviews = current.existingReviews ?? [];
-					try {
-						const resolved = resolvedFromSession(current);
-						existingReviews = await fetchExistingReviewsViaGh(resolved);
-						existingComments = await fetchExistingCommentsViaGh(
-							resolved,
-							existingReviews,
-						);
-					} catch {
-						// Submission succeeded; a later refresh/background sync can hydrate it.
-					}
+		const runSubmit = (async () => {
+			const current = (await prStore.get()) ?? session;
+			const expectedHeadSha =
+				typeof body.expectedHeadSha === "string" && body.expectedHeadSha.trim()
+					? body.expectedHeadSha.trim()
+					: undefined;
+			if (expectedHeadSha && expectedHeadSha !== current.headSha) {
+				return {
+					status: 409,
+					ok: false,
+					error: "expectedHeadSha does not match the reviewed head",
+					headSha: current.headSha,
+				};
+			}
+			const pendingReviewIdRaw = body.pendingReviewId;
+			const pendingReviewId =
+				typeof pendingReviewIdRaw === "number" ? pendingReviewIdRaw : undefined;
+			const openComments = (current.comments ?? []).filter(
+				(comment) => comment.status === "open",
+			);
+			const invalidAnchors = validateDraftAnchorsAgainstPatch(
+				openComments,
+				current.diff ?? "",
+			);
+			if (invalidAnchors.length > 0) {
+				return {
+					status: 422,
+					ok: false,
+					error: `Invalid inline review anchor(s): ${invalidAnchors.join("; ")}`,
+					invalidAnchors,
+				};
+			}
+
+			const submittedIds = new Set(openComments.map((comment) => comment.id));
+			const publicationDecision = decision as PrDecision;
+			await prStore.apply((latest) => {
+				if (!latest || !samePrIdentity(latest, current)) return latest;
+				return {
+					...latest,
+					reviewBody: generalBody,
+					reviewDecision: publicationDecision,
+					publication: {
+						state: "sending",
+						decision: publicationDecision,
+						body: generalBody,
+						updatedAt: Date.now(),
+						headSha: latest.headSha,
+					},
+				};
+			});
+			const pendingReview =
+				pendingReviewId != null
+					? findPendingReview(current.existingReviews, pendingReviewId)
+					: undefined;
+			const result = await githubSubmitReview({
+				resolved: resolvedFromSession(current),
+				decision: publicationDecision,
+				body: generalBody,
+				comments: openComments,
+				commitId: current.headSha,
+				pendingReviewId,
+				pendingReviewNodeId: pendingReview?.nodeId,
+				pendingReviewBody: pendingReview?.body,
+			});
+
+			const effectiveSubmittedIds =
+				result.submittedCommentIds !== undefined
+					? new Set(result.submittedCommentIds)
+					: result.ok
+						? submittedIds
+						: new Set<string>();
+
+			if (result.ok) {
+				let freshReviews: PrExistingReview[] | undefined;
+				let freshComments: PrExistingComment[] | undefined;
+				let submitThreadStateUnavailable: boolean | undefined;
+				try {
+					const resolved = resolvedFromSession(current);
+					freshReviews = await fetchExistingReviewsViaGh(resolved);
+					const detailed = await fetchExistingCommentsViaGhDetailed(
+						resolved,
+						freshReviews,
+					);
+					freshComments = detailed.comments;
+					submitThreadStateUnavailable = detailed.threadStateUnavailable;
+				} catch {
+					// Submission succeeded; a later refresh/background sync can hydrate it.
+				}
+				await prStore.apply((latest) => {
+					if (!latest || !samePrIdentity(latest, current)) return latest;
+					let existingReviews = freshReviews ?? latest.existingReviews ?? [];
 					if (
 						result.reviewId != null &&
 						!existingReviews.some((review) => review.id === result.reviewId)
@@ -3887,69 +4690,105 @@ export function createApp(
 								author: null,
 								body: generalBody,
 								state: stateByDecision[decision as PrDecision],
-								submittedAt: new Date().toISOString(),
+								submittedAt:
+									decision === "draft" ? null : new Date().toISOString(),
 								htmlUrl: result.reviewUrl,
 								commitId: current.headSha,
 							},
 							...existingReviews,
 						];
 					}
-					await prStore.apply((latest) => {
-						if (!latest) return null;
-						return {
-							...latest,
-							comments: (latest.comments ?? []).filter(
-								(comment) => !submittedIds.has(comment.id),
-							),
-							existingComments,
-							existingReviews,
-							submittedAt: Date.now(),
-							submittedReviewId: result.reviewId,
-							submittedReviewUrl: result.reviewUrl,
-							authSource: result.authSource === "none" ? undefined : result.authSource,
-							publication: {
-								state: result.reviewId == null ? "unknown" : "confirmed",
-								decision: publicationDecision,
-								body: generalBody,
-								updatedAt: Date.now(),
-								reviewId: result.reviewId,
-								reviewUrl: result.reviewUrl,
-								headSha: latest.headSha,
-							},
-						};
-					});
-				} else {
-					await prStore.apply((latest) => {
-						if (!latest) return null;
-						return {
-							...latest,
-							publication: {
-								state: "failed",
-								decision: publicationDecision,
-								body: generalBody,
-								updatedAt: Date.now(),
-								error: result.error,
-								headSha: latest.headSha,
-							},
-						};
-					});
-				}
+					let existingComments = latest.existingComments ?? [];
+					let remainingPending = latest.pendingOptimisticReplyIds ?? [];
+					let remainingTimestamps =
+						latest.pendingOptimisticReplyTimestamps ?? {};
+					if (freshComments !== undefined) {
+						const merged = mergeFreshWithLocalOptimistic(
+							freshComments,
+							latest.existingComments,
+							latest.pendingOptimisticReplyIds ?? [],
+							latest.pendingOptimisticReplyTimestamps,
+							submitThreadStateUnavailable,
+						);
+						existingComments = merged.existingComments;
+						remainingPending = merged.remainingPending;
+						remainingTimestamps = merged.remainingTimestamps;
+					}
+					const out: PrSession = {
+						...latest,
+						comments: (latest.comments ?? []).filter(
+							(comment) => !effectiveSubmittedIds.has(comment.id),
+						),
+						existingComments,
+						existingReviews,
+						submittedAt: Date.now(),
+						submittedReviewId: result.reviewId,
+						submittedReviewUrl: result.reviewUrl,
+						authSource: result.authSource === "none" ? undefined : result.authSource,
+						publication: {
+							state: result.reviewId == null ? "unknown" : "confirmed",
+							decision: publicationDecision,
+							body: generalBody,
+							updatedAt: Date.now(),
+							reviewId: result.reviewId,
+							reviewUrl: result.reviewUrl,
+							headSha: latest.headSha,
+						},
+					};
+					if (remainingPending.length > 0) {
+						out.pendingOptimisticReplyIds = remainingPending;
+						out.pendingOptimisticReplyTimestamps = remainingTimestamps;
+					} else {
+						delete out.pendingOptimisticReplyIds;
+						delete out.pendingOptimisticReplyTimestamps;
+					}
+					return out;
+				});
+			} else {
+				await prStore.apply((latest) => {
+					if (!latest || !samePrIdentity(latest, current)) return latest;
+					return {
+						...latest,
+						comments:
+							effectiveSubmittedIds.size > 0
+								? (latest.comments ?? []).filter(
+										(comment) => !effectiveSubmittedIds.has(comment.id),
+									)
+								: latest.comments,
+						publication: {
+							state: result.ambiguousOutcome ? "unknown" : "failed",
+							decision: publicationDecision,
+							body: generalBody,
+							updatedAt: Date.now(),
+							error: result.error,
+							headSha: latest.headSha,
+						},
+					};
+				});
+			}
 
-				return {
-					ok: result.ok,
-					reviewId: result.reviewId,
-					reviewUrl: result.reviewUrl,
-					failedComments: result.failedComments ?? 0,
-					authSource: result.authSource,
-					error: result.error,
-					dryRun: false as const,
-				};
-			})().finally(() => {
-				submitInFlight = null;
-			});
-		}
-		const responseBody = await submitInFlight;
-		return responseBody.ok ? c.json(responseBody) : c.json(responseBody, 502);
+			return {
+				status: result.ok ? 200 : 502,
+				ok: result.ok,
+				reviewId: result.reviewId,
+				reviewUrl: result.reviewUrl,
+				failedComments: result.failedComments ?? 0,
+				...(result.failedCommentIds
+					? { failedCommentIds: result.failedCommentIds }
+					: {}),
+				...(result.failedErrors ? { failedErrors: result.failedErrors } : {}),
+				...(result.ambiguousOutcome ? { ambiguousOutcome: true } : {}),
+				authSource: result.authSource,
+				error: result.error,
+				dryRun: false as const,
+			};
+		})().finally(() => {
+			if (submitInFlight?.promise === runSubmit) submitInFlight = null;
+		});
+		submitInFlight = { key: idempotencyKey, promise: runSubmit };
+		const responseBody = await runSubmit;
+		const { status, ...payload } = responseBody;
+		return c.json(payload, status as 200 | 409 | 422 | 502);
 	});
 
 	// ── Agent handoff: "agent waits, human releases" ──────────────────────────
@@ -3981,6 +4820,16 @@ export function createApp(
 
 		const openCount = all.filter((x) => x.status === "open").length;
 
+		const liveOpts = customMode
+			? diffOpts
+			: {
+					...diffOpts,
+					staged: typeof body?.staged === "boolean" ? body.staged : diffOpts.staged,
+					includeUntracked:
+						typeof body?.untracked === "boolean"
+							? body.untracked
+							: diffOpts.includeUntracked,
+				};
 		// Snapshot live-diff fingerprints so the next review can show
 		// "files changed since last send" even after the agent rewrites the tree.
 		let diffFingerprints: Record<string, string> | undefined;
@@ -3992,7 +4841,7 @@ export function createApp(
 					diffFingerprints = fingerprintDiffFiles(prSession.diff);
 				}
 			} else {
-				const live = await executeDiffWithMeta(diffOpts);
+				const live = await executeDiffWithMeta(liveOpts);
 				if (live.patch) {
 					diffFingerprints = fingerprintDiffFiles(live.patch);
 				}
@@ -4066,13 +4915,25 @@ export function createApp(
 			});
 		}
 
+		const stagedQ = c.req.query("staged");
+		const untrackedQ = c.req.query("untracked");
+		const liveOpts = customMode
+			? diffOpts
+			: {
+					...diffOpts,
+					staged: stagedQ === undefined ? diffOpts.staged : stagedQ === "true",
+					includeUntracked:
+						untrackedQ === undefined
+							? diffOpts.includeUntracked
+							: untrackedQ === "true",
+				};
 		let currentPatch = "";
 		try {
 			if (prMode) {
 				const prSession = await prStore.get();
 				currentPatch = prSession?.diff ?? "";
 			} else {
-				const live = await executeDiffWithMeta(diffOpts);
+				const live = await executeDiffWithMeta(liveOpts);
 				currentPatch = live.patch ?? "";
 			}
 		} catch (err: any) {
@@ -4158,6 +5019,7 @@ export function createApp(
 			source: typeof body.source === "string" ? body.source : undefined,
 			model: typeof body.model === "string" ? body.model : undefined,
 		});
+		broadcast("plans", Date.now().toString());
 		return c.json(plan, 201);
 	});
 
@@ -4173,12 +5035,14 @@ export function createApp(
 			model: typeof model === "string" ? model : undefined,
 		});
 		if (!updated) return c.json({ error: "Plan not found" }, 404);
+		broadcast("plans", Date.now().toString());
 		return c.json(updated);
 	});
 
 	app.delete("/api/plans/:id", async (c) => {
 		const removed = await plans.remove(c.req.param("id"));
 		if (!removed) return c.json({ error: "Plan not found" }, 404);
+		broadcast("plans", Date.now().toString());
 		return c.json({ ok: true });
 	});
 
@@ -4241,6 +5105,7 @@ export function createApp(
 		};
 		const updated = await plans.addComment(planId, comment);
 		if (!updated) return c.json({ error: "Plan not found" }, 404);
+		broadcast("plans", Date.now().toString());
 		return c.json(updated, 201);
 	});
 
@@ -4252,6 +5117,7 @@ export function createApp(
 			{ body, status },
 		);
 		if (!updated) return c.json({ error: "Plan or comment not found" }, 404);
+		broadcast("plans", Date.now().toString());
 		return c.json(updated);
 	});
 
@@ -4261,6 +5127,7 @@ export function createApp(
 			c.req.param("commentId"),
 		);
 		if (!updated) return c.json({ error: "Plan or comment not found" }, 404);
+		broadcast("plans", Date.now().toString());
 		return c.json(updated);
 	});
 
@@ -4279,6 +5146,7 @@ export function createApp(
 			reply,
 		);
 		if (!updated) return c.json({ error: "Plan or comment not found" }, 404);
+		broadcast("plans", Date.now().toString());
 		return c.json(updated);
 	});
 
@@ -4293,6 +5161,7 @@ export function createApp(
 		);
 		if (!updated)
 			return c.json({ error: "Plan, comment, or reply not found" }, 404);
+		broadcast("plans", Date.now().toString());
 		return c.json(updated);
 	});
 
@@ -4306,6 +5175,7 @@ export function createApp(
 			);
 			if (!updated)
 				return c.json({ error: "Plan, comment, or reply not found" }, 404);
+			broadcast("plans", Date.now().toString());
 			return c.json(updated);
 		},
 	);
@@ -5648,6 +6518,10 @@ async function newestActivityMs(projectDir: string): Promise<number | null> {
 		"plans.json",
 		"mockups.json",
 		"pr-session.json",
+		"server.json",
+		"design-system.json",
+		"viewed.json",
+		"ui-state.json",
 	]) {
 		const file = join(projectDir, name);
 		if (!existsSync(file)) continue;
@@ -5655,26 +6529,62 @@ async function newestActivityMs(projectDir: string): Promise<number | null> {
 		if (m !== null) candidates.push(m);
 	}
 
-	const attachmentsDir = join(projectDir, "attachments");
-	if (existsSync(attachmentsDir)) {
-		const dirM = await safeStat(attachmentsDir);
+	for (const sub of ["attachments", "sessions", "ai"]) {
+		const subDir = join(projectDir, sub);
+		if (!existsSync(subDir)) continue;
+		const dirM = await safeStat(subDir);
 		if (dirM !== null) candidates.push(dirM);
 		try {
-			for (const file of await readdir(attachmentsDir)) {
-				const m = await safeStat(join(attachmentsDir, file));
+			for (const file of await readdir(subDir)) {
+				const m = await safeStat(join(subDir, file));
 				if (m !== null) candidates.push(m);
 			}
 		} catch {
-			// unreadable attachments dir — fall back to whatever we already have
+			// unreadable subdir — fall back to whatever we already have
 		}
 	}
 
 	return candidates.length ? Math.max(...candidates) : null;
 }
 
-export async function cleanupStaleProjects(): Promise<void> {
-	const baseDir = join(homedir(), ".diffing");
+async function hasLiveSessionLock(projectDir: string): Promise<boolean> {
+	if (existsSync(join(projectDir, "server-startup.lock"))) return true;
+	const checkLockFile = async (path: string): Promise<boolean> => {
+		try {
+			const parsed = JSON.parse(await readFile(path, "utf-8")) as { pid?: number };
+			if (typeof parsed.pid === "number" && isLockProcessAlive(parsed as any)) {
+				return true;
+			}
+		} catch {
+			// ignore invalid lock file
+		}
+		return false;
+	};
+	if (existsSync(join(projectDir, "server.json"))) {
+		if (await checkLockFile(join(projectDir, "server.json"))) return true;
+	}
+	const sessionsDir = join(projectDir, "sessions");
+	if (existsSync(sessionsDir)) {
+		try {
+			for (const entry of await readdir(sessionsDir)) {
+				if (!entry.endsWith(".json")) continue;
+				if (await checkLockFile(join(sessionsDir, entry))) return true;
+			}
+		} catch {
+			// ignore
+		}
+	}
+	return false;
+}
+
+export async function cleanupStaleProjects(
+	currentProjectDir?: string,
+): Promise<void> {
+	const baseDir = resolve(
+		process.env.DIFFING_STORAGE_ROOT ?? join(homedir(), ".diffing"),
+	);
 	if (!existsSync(baseDir)) return;
+	const currentResolved = currentProjectDir ? resolve(currentProjectDir) : null;
 
 	try {
 		const entries = await readdir(baseDir, { withFileTypes: true });
@@ -5683,7 +6593,9 @@ export async function cleanupStaleProjects(): Promise<void> {
 
 		for (const entry of entries) {
 			if (entry.isDirectory()) {
-				const projectDir = join(baseDir, entry.name);
+				const projectDir = resolve(baseDir, entry.name);
+				if (currentResolved && projectDir === currentResolved) continue;
+				if (await hasLiveSessionLock(projectDir)) continue;
 				const repoPathFile = join(projectDir, "repo_path.txt");
 
 				let shouldDelete = false;
@@ -5749,7 +6661,13 @@ export async function startServer(options: {
 				"Run the full TypeScript/client build before starting diffing.",
 		);
 	}
-	cleanupStaleProjects().catch((err) => {
+	let currentProjectDir: string | undefined;
+	try {
+		currentProjectDir = getProjectStorageDir(getRepoRoot());
+	} catch {
+		currentProjectDir = undefined;
+	}
+	cleanupStaleProjects(currentProjectDir).catch((err) => {
 		console.error("Failed to clean up stale projects:", err);
 	});
 
@@ -5771,8 +6689,19 @@ export async function startServer(options: {
 			const resolved = parsePrRef(options.prRef, cwdRepo ?? undefined);
 			const existing = await store.get();
 			if (!existing || !samePrIdentity(existing, resolved)) {
+				const saved = await store.getFor(resolved);
 				const session = await buildPrSession(options.prRef);
-				await store.set(session);
+				await store.set(
+					saved
+						? {
+								...session,
+								comments: saved.comments ?? [],
+								reviewBody: saved.reviewBody,
+								reviewDecision: saved.reviewDecision,
+								publication: saved.publication,
+							}
+						: session,
+				);
 			}
 			prMode = true;
 		} catch (err: any) {

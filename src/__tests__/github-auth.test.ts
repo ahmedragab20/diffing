@@ -1,5 +1,9 @@
 import { describe, it, expect } from 'vitest'
-import { parseGhAuthStatusUser } from '../lib/github.js'
+import {
+  githubGraphqlUrl,
+  isGithubDotCom,
+  parseGhAuthStatusUser,
+} from '../lib/github.js'
 
 describe('parseGhAuthStatusUser', () => {
   // `gh auth status` has changed its output phrasing across versions and
@@ -62,5 +66,15 @@ Run gh auth login to authenticate.
   Some other line that mentions "as old-style" historically.
 `
     expect(parseGhAuthStatusUser(output)).toBe('new-style')
+  })
+})
+
+describe('isGithubDotCom / githubGraphqlUrl', () => {
+  it('treats github.com case-insensitively and derives GraphQL URLs', () => {
+    expect(isGithubDotCom('GitHub.COM')).toBe(true)
+    expect(isGithubDotCom('ghe.example.com')).toBe(false)
+    expect(githubGraphqlUrl()).toBe('https://api.github.com/graphql')
+    expect(githubGraphqlUrl('GitHub.COM')).toBe('https://api.github.com/graphql')
+    expect(githubGraphqlUrl('ghe.example.com')).toBe('https://ghe.example.com/api/graphql')
   })
 })

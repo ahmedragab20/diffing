@@ -297,6 +297,27 @@ describe("useComments", () => {
     });
   });
 
+  it("rejects returned promises when resolve, unresolve, remove, or removeReply fail", async () => {
+    mockApi();
+    const { result } = renderHook(() => useComments(), {
+      wrapper: createWrapper(),
+    });
+    await waitFor(() => expect(result.current.comments).toHaveLength(2));
+
+    mockFetch.mockImplementation(() =>
+      Promise.resolve({
+        ok: false,
+        status: 500,
+        json: () => Promise.resolve({ error: "boom" }),
+      }),
+    );
+
+    await expect(result.current.resolveComment("c1")).rejects.toThrow("boom");
+    await expect(result.current.unresolveComment("c1")).rejects.toThrow("boom");
+    await expect(result.current.removeComment("c1")).rejects.toThrow("HTTP 500");
+    await expect(result.current.removeReply("c2", "r1")).rejects.toThrow("boom");
+  });
+
   describe("getAnnotationsForFile", () => {
     it("returns annotations for a specific file", async () => {
       mockApi();

@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { render, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { describe, expect, it, vi, beforeEach } from "vitest";
 import type { FileDiffMetadata } from "@pierre/diffs";
 import type { FileSearchSession } from "../../hooks/useFileSearch";
@@ -14,11 +14,33 @@ const { lastProps, StubFileDiff, StubMultiFileDiff } = vi.hoisted(() => {
       hunkLineCount?: number;
       spacing?: number;
     };
-    options?: { expandUnchanged?: boolean };
+    options?: {
+      expandUnchanged?: boolean;
+      diffStyle?: string;
+      onGutterUtilityClick?: (range: {
+        side: "additions" | "deletions";
+        start: number;
+        end: number;
+      }) => void;
+    };
+    lineAnnotations?: Array<{
+      side: string;
+      lineNumber: number;
+      metadata: Record<string, unknown>;
+    }>;
+    renderAnnotation?: (annotation: unknown) => React.ReactNode;
   } = {};
-  const StubFileDiff = (props: { metrics?: unknown; options?: unknown }) => {
+  const StubFileDiff = (props: {
+    metrics?: unknown;
+    options?: unknown;
+    lineAnnotations?: unknown;
+    renderAnnotation?: (annotation: unknown) => React.ReactNode;
+  }) => {
     lastProps.metrics = props.metrics as typeof lastProps.metrics;
     lastProps.options = props.options as typeof lastProps.options;
+    lastProps.lineAnnotations =
+      props.lineAnnotations as typeof lastProps.lineAnnotations;
+    lastProps.renderAnnotation = props.renderAnnotation;
     return <div data-testid="filediff" />;
   };
   const StubMultiFileDiff = (props: { metrics?: unknown; options?: unknown }) => {
@@ -32,6 +54,19 @@ const { lastProps, StubFileDiff, StubMultiFileDiff } = vi.hoisted(() => {
 vi.mock("@pierre/diffs/react", () => ({
   FileDiff: StubFileDiff,
   MultiFileDiff: StubMultiFileDiff,
+}));
+
+vi.mock("../CommentForm", () => ({
+  CommentForm: (props: {
+    draftKey?: string;
+    onAdjustEnd?: (delta: number) => void;
+  }) => (
+    <div data-testid="comment-form" data-draft-key={props.draftKey}>
+      <button type="button" onClick={() => props.onAdjustEnd?.(1)}>
+        grow-range
+      </button>
+    </div>
+  ),
 }));
 
 import { FileDiffCard } from "../FileDiffCard";
@@ -188,5 +223,213 @@ describe("FileDiffCard virtualization metrics", () => {
 
     await findByTestId("multifilediff");
     expect(lastProps.options?.expandUnchanged).toBe(false);
+  });
+
+  it("places pending composer after existing annotations and keeps draftKey stable on range step", () => {
+    const existing = {
+      side: "additions" as const,
+      lineNumber: 2,
+      metadata: {
+        id: "c1",
+        filePath: FILE_PATH,
+        side: "additions" as const,
+        lineNumber: 2,
+        lineContent: "x",
+        body: "existing",
+        status: "open" as const,
+        createdAt: 1,
+        replies: [],
+      },
+    };
+    const bigDiff = {
+      ...fileDiff,
+      hunks: [
+        {
+          additionStart: 1,
+          additionCount: 10,
+          additionLineIndex: 0,
+          deletionStart: 1,
+          deletionCount: 10,
+          deletionLineIndex: 0,
+        },
+      ],
+      additionLines: Array.from({ length: 10 }, (_, i) => `add ${i}`),
+      deletionLines: Array.from({ length: 10 }, (_, i) => `del ${i}`),
+    } as unknown as FileDiffMetadata;
+
+    render(
+      <FileDiffCard
+        fileDiff={bigDiff}
+        filePath={FILE_PATH}
+        annotations={[existing]}
+        diffStyle="split"
+        narrowForSplit={false}
+        tabSize={4}
+        viewed={false}
+        theme="rose-pine"
+        lineDiffType="word"
+        lineWrap={false}
+        diffIndicators="classic"
+        showLineNumbers
+        hunkSeparators="line-info"
+        lineHoverHighlight="both"
+        fontSize={13}
+        monoFontFamily="monospace"
+        expandContextByDefault={false}
+        collapsedContextThreshold={10}
+        expansionLineCount={20}
+        autoCollapseLineThreshold={0}
+        onViewedChange={vi.fn()}
+        onAddComment={vi.fn()}
+        onDeleteComment={vi.fn()}
+      />,
+    );
+
+    act(() => {
+      lastProps.options?.onGutterUtilityClick?.({
+        side: "additions",
+        start: 3,
+        end: 3,
+      });
+    });
+
+    expect(lastProps.lineAnnotations).toHaveLength(2);
+    expect(lastProps.lineAnnotations?.[0].metadata).toBe(existing.metadata);
+    expect(lastProps.lineAnnotations?.[1].metadata).toEqual({ _pending: true });
+
+    const renderedPending = lastProps.renderAnnotation?.(
+      lastProps.lineAnnotations![1],
+    );
+    const { container } = render(<>{renderedPending}</>);
+    const firstKey = container
+      .querySelector('[data-testid="comment-form"]')
+      ?.getAttribute("data-draft-key");
+    expect(firstKey).toBe(`new:${FILE_PATH}:additions:3`);
+
+    fireEvent.click(screen.getByRole("button", { name: "grow-range" }));
+    expect(lastProps.lineAnnotations?.[1].lineNumber).toBe(4);
+    const updatedPending = lastProps.renderAnnotation?.(
+      lastProps.lineAnnotations![1],
+    );
+    const updated = render(<>{updatedPending}</>);
+    expect(
+      updated.container
+        .querySelector('[data-testid="comment-form"]')
+        ?.getAttribute("data-draft-key"),
+    ).toBe(firstKey);
+  });
+
+  it("does not auto-collapse an expanded card when SSE grows lineTotal past the threshold", () => {
+    const small = {
+      ...fileDiff,
+      additionLines: ["a", "b"],
+      deletionLines: [],
+    } as unknown as FileDiffMetadata;
+    const grown = {
+      ...fileDiff,
+      additionLines: Array.from({ length: 10 }, (_, i) => `line ${i}`),
+      deletionLines: [],
+    } as unknown as FileDiffMetadata;
+
+    const { container, rerender } = render(
+      <FileDiffCard
+        fileDiff={small}
+        filePath={FILE_PATH}
+        annotations={[]}
+        diffStyle="split"
+        narrowForSplit={false}
+        tabSize={4}
+        viewed={false}
+        theme="rose-pine"
+        lineDiffType="word"
+        lineWrap={false}
+        diffIndicators="classic"
+        showLineNumbers
+        hunkSeparators="line-info"
+        lineHoverHighlight="both"
+        fontSize={13}
+        monoFontFamily="monospace"
+        expandContextByDefault={false}
+        collapsedContextThreshold={10}
+        expansionLineCount={20}
+        autoCollapseLineThreshold={5}
+        onViewedChange={vi.fn()}
+        onAddComment={vi.fn()}
+        onDeleteComment={vi.fn()}
+      />,
+    );
+    expect(container.querySelector(".file-diff-collapsed")).toBeNull();
+
+    rerender(
+      <FileDiffCard
+        fileDiff={grown}
+        filePath={FILE_PATH}
+        annotations={[]}
+        diffStyle="split"
+        narrowForSplit={false}
+        tabSize={4}
+        viewed={false}
+        theme="rose-pine"
+        lineDiffType="word"
+        lineWrap={false}
+        diffIndicators="classic"
+        showLineNumbers
+        hunkSeparators="line-info"
+        lineHoverHighlight="both"
+        fontSize={13}
+        monoFontFamily="monospace"
+        expandContextByDefault={false}
+        collapsedContextThreshold={10}
+        expansionLineCount={20}
+        autoCollapseLineThreshold={5}
+        onViewedChange={vi.fn()}
+        onAddComment={vi.fn()}
+        onDeleteComment={vi.fn()}
+      />,
+    );
+    expect(container.querySelector(".file-diff-collapsed")).toBeNull();
+  });
+
+  it("skips per-card ResizeObserver when narrowForSplit is supplied", () => {
+    const observe = vi.fn();
+    const prev = globalThis.ResizeObserver;
+    globalThis.ResizeObserver = class {
+      observe = observe;
+      unobserve = vi.fn();
+      disconnect = vi.fn();
+    } as unknown as typeof ResizeObserver;
+    try {
+      render(
+        <FileDiffCard
+          fileDiff={fileDiff}
+          filePath={FILE_PATH}
+          annotations={[]}
+          diffStyle="split"
+          narrowForSplit
+          tabSize={4}
+          viewed={false}
+          theme="rose-pine"
+          lineDiffType="word"
+          lineWrap={false}
+          diffIndicators="classic"
+          showLineNumbers
+          hunkSeparators="line-info"
+          lineHoverHighlight="both"
+          fontSize={13}
+          monoFontFamily="monospace"
+          expandContextByDefault={false}
+          collapsedContextThreshold={10}
+          expansionLineCount={20}
+          autoCollapseLineThreshold={0}
+          onViewedChange={vi.fn()}
+          onAddComment={vi.fn()}
+          onDeleteComment={vi.fn()}
+        />,
+      );
+      expect(observe).not.toHaveBeenCalled();
+      expect(lastProps.options?.diffStyle).toBe("unified");
+    } finally {
+      globalThis.ResizeObserver = prev;
+    }
   });
 });

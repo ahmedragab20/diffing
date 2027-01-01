@@ -24,13 +24,13 @@ import { AlertTriangle } from "lucide-react";
 
 interface CommentTrackerProps {
   comments: ReviewComment[];
-  resolveComment: (id: string) => void;
-  unresolveComment: (id: string) => void;
-  removeComment: (id: string) => void;
+  resolveComment: (id: string) => void | Promise<unknown>;
+  unresolveComment: (id: string) => void | Promise<unknown>;
+  removeComment: (id: string) => void | Promise<unknown>;
   addReply: (id: string, body: string) => unknown | Promise<unknown>;
-  editComment: (id: string, body: string) => void;
-  editReply?: (commentId: string, replyId: string, body: string) => void;
-  removeReply?: (commentId: string, replyId: string) => void;
+  editComment: (id: string, body: string) => void | Promise<unknown>;
+  editReply?: (commentId: string, replyId: string, body: string) => void | Promise<unknown>;
+  removeReply?: (commentId: string, replyId: string) => void | Promise<unknown>;
 }
 
 type Status = "open" | "replied" | "resolved";
@@ -225,6 +225,7 @@ function CommentCard({
   const [editing, setEditing] = useState(false);
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [statusError, setStatusError] = useState<string | null>(null);
+  const [statusBusy, setStatusBusy] = useState(false);
 
   const jump = useCallback(() => {
     if (comment.lineNumber > 0) {
@@ -277,6 +278,7 @@ function CommentCard({
         <CommentForm
           draftKey={`tracker-edit:${comment.id}`}
           initialBody={comment.body}
+          showSeverity={false}
           onCancel={() => setEditing(false)}
           onSubmit={async (body) => {
             await editComment(comment.id, body);
@@ -308,13 +310,18 @@ function CommentCard({
         </button>
         <button
           className={`cmt-act ${resolved ? "cmt-act-resolved" : ""}`}
+          disabled={statusBusy}
           onClick={async () => {
+            if (statusBusy) return;
+            setStatusBusy(true);
             setStatusError(null);
             try {
               if (resolved) { await unresolveComment(comment.id); haptic("light"); }
               else { await resolveComment(comment.id); haptic("success"); sound("resolve"); }
             } catch (error) {
               setStatusError(error instanceof Error ? error.message : "Could not update conversation");
+            } finally {
+              setStatusBusy(false);
             }
           }}
           title={resolved ? "Reopen" : "Resolve"}
@@ -329,10 +336,20 @@ function CommentCard({
           <span className="cmt-confirm">
             <button
               className="cmt-act cmt-act-danger"
-              onClick={() => {
-                removeComment(comment.id);
-                haptic("medium");
-                sound("remove");
+              disabled={statusBusy}
+              onClick={async () => {
+                if (statusBusy) return;
+                setStatusBusy(true);
+                setStatusError(null);
+                try {
+                  await removeComment(comment.id);
+                  haptic("medium");
+                  sound("remove");
+                } catch (error) {
+                  setStatusError(error instanceof Error ? error.message : "Could not delete comment");
+                } finally {
+                  setStatusBusy(false);
+                }
               }}
               title="Confirm delete"
             >
@@ -379,8 +396,28 @@ function CommentCard({
             <ReplyRow
               key={r.id}
               reply={r}
+              busy={statusBusy}
               onEdit={editReply ? (body) => editReply(comment.id, r.id, body) : undefined}
-              onRemove={removeReply ? () => removeReply(comment.id, r.id) : undefined}
+              onRemove={
+                removeReply
+                  ? async () => {
+                      if (statusBusy) return;
+                      setStatusBusy(true);
+                      setStatusError(null);
+                      try {
+                        await removeReply(comment.id, r.id);
+                      } catch (error) {
+                        setStatusError(
+                          error instanceof Error
+                            ? error.message
+                            : "Could not delete reply",
+                        );
+                      } finally {
+                        setStatusBusy(false);
+                      }
+                    }
+                  : undefined
+              }
             />
           ))}
         </ul>
@@ -390,6 +427,7 @@ function CommentCard({
         <div className="cmt-reply-composer">
           <CommentForm
             draftKey={`reply:${comment.id}`}
+            showSeverity={false}
             onCancel={() => setReplying(false)}
             onSubmit={async (body) => {
               await addReply(comment.id, body);
@@ -405,12 +443,14 @@ function CommentCard({
 
 function ReplyRow({
   reply,
+  busy = false,
   onEdit,
   onRemove,
 }: {
   reply: CommentReply;
-  onEdit?: (body: string) => void;
-  onRemove?: () => void;
+  busy?: boolean;
+  onEdit?: (body: string) => void | Promise<unknown>;
+  onRemove?: () => void | Promise<unknown>;
 }) {
   const isAgent =
     reply.role === "agent" || (reply.role == null && !!reply.model);
@@ -437,7 +477,8 @@ function ReplyRow({
         )}
         {onRemove && <button
           className="cmt-reply-act cmt-act-del"
-          onClick={onRemove}
+          disabled={busy}
+          onClick={() => void onRemove()}
           title="Delete reply"
         >
           <Trash2 size={11} aria-hidden="true" />
@@ -447,6 +488,7 @@ function ReplyRow({
         <CommentForm
           draftKey={`tracker-reply-edit:${reply.id}`}
           initialBody={reply.body}
+          showSeverity={false}
           onCancel={() => setEditing(false)}
           onSubmit={async (body) => {
             await onEdit?.(body);

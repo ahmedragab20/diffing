@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { clearDraft, getDraft, setDraft } from '../drafts'
+import { clearDraft, flushDraftsNow, getDraft, setDraft } from '../drafts'
+import { flushUiStateNow } from '../utils/uiState'
 
 describe('drafts', () => {
   beforeEach(() => {
@@ -23,5 +24,34 @@ describe('drafts', () => {
     clearDraft('k2')
     vi.advanceTimersByTime(600)
     expect(getDraft('k2')).toBeNull()
+  })
+
+  it('flushes pending drafts and uiState immediately on flushDraftsNow/flushUiStateNow and pagehide', () => {
+    const fetchMock = vi.mocked(fetch)
+    fetchMock.mockClear()
+    setDraft('unsaved draft', 'k3')
+    flushDraftsNow()
+    flushUiStateNow({ keepalive: true })
+
+    expect(fetchMock).toHaveBeenCalledWith(
+      '/api/ui-state',
+      expect.objectContaining({
+        method: 'PUT',
+        keepalive: true,
+        body: expect.stringContaining('unsaved draft'),
+      }),
+    )
+
+    fetchMock.mockClear()
+    setDraft('hidden draft', 'k4')
+    window.dispatchEvent(new Event('pagehide'))
+    expect(fetchMock).toHaveBeenCalledWith(
+      '/api/ui-state',
+      expect.objectContaining({
+        method: 'PUT',
+        keepalive: true,
+        body: expect.stringContaining('hidden draft'),
+      }),
+    )
   })
 })

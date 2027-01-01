@@ -266,4 +266,14 @@ describe("ReviewCore", () => {
     await expect(request(recovered, h.humanToken, { op: "comment.add", fileIndex: 0, side: "additions", lineNumber: 1, body: "x" }, "00000000-0000-4000-8000-000000000010", "uncertain", 2)).resolves.toBeDefined();
     expect(recovered.state(h.humanToken).comments).toHaveLength(1);
   });
+
+  it("caches projected state per store version and isolates clones from caller mutations", async () => {
+    const h = await harness();
+    await request(h.core, h.humanToken, { op: "capture" }, null, "capture-cache");
+    const first = h.core.state(h.humanToken);
+    expect(first.snapshots).toHaveLength(1);
+    first.snapshots.length = 0;
+    const second = h.core.state(h.humanToken);
+    expect(second.snapshots).toHaveLength(1);
+  });
 });

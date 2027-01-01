@@ -34,9 +34,12 @@ export function getFileCardElement(filePath: string): HTMLElement | null {
 
 function clearRow(row: HTMLElement) {
   const hadHit =
-    row.classList.contains(FIND_HIT_CLASS) || row.classList.contains(FIND_HIT_CURRENT_CLASS)
+    row.classList.contains(FIND_HIT_CLASS) ||
+    row.classList.contains(FIND_HIT_CURRENT_CLASS) ||
+    'findQuery' in row.dataset
   if (!hadHit) return
   row.classList.remove(FIND_HIT_CURRENT_CLASS, FIND_HIT_CLASS)
+  delete row.dataset.findQuery
   row.querySelectorAll(`.${FIND_HIT_TEXT_CLASS}`).forEach((span) => {
     span.classList.remove(FIND_HIT_TEXT_CLASS)
   })
@@ -108,6 +111,7 @@ export function syncFindHighlights(
     const isCurrent = matching.includes(currentIndex)
     const wasHighlighted =
       row.classList.contains(FIND_HIT_CLASS) || row.classList.contains(FIND_HIT_CURRENT_CLASS)
+    const queryChanged = row.dataset.findQuery !== q
     if (isCurrent) {
       row.classList.add(FIND_HIT_CURRENT_CLASS)
       row.classList.remove(FIND_HIT_CLASS)
@@ -115,8 +119,16 @@ export function syncFindHighlights(
       row.classList.add(FIND_HIT_CLASS)
       row.classList.remove(FIND_HIT_CURRENT_CLASS)
     }
-    // Only scan token spans for rows that were not highlighted before, so the
-    // recurring interval tick does not re-walk every row's children.
-    if (!wasHighlighted) highlightTextInRow(row, q)
+    // Only scan token spans for rows that were not highlighted before or whose
+    // query changed, so the recurring interval tick skips unchanged rows.
+    if (!wasHighlighted || queryChanged) {
+      if (queryChanged) {
+        row.querySelectorAll(`.${FIND_HIT_TEXT_CLASS}`).forEach((span) => {
+          span.classList.remove(FIND_HIT_TEXT_CLASS)
+        })
+      }
+      row.dataset.findQuery = q
+      highlightTextInRow(row, q)
+    }
   }
 }

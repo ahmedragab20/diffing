@@ -56,7 +56,7 @@ describe("await-review CLI protocol", () => {
     expect(calls.find((url) => url.includes("/api/review/await"))).toContain("sinceRound=3");
   });
 
-  it.each([5, 0])("replays the latest cached round by starting at round-1 (%s)", async (round) => {
+  it.each([5, 0])("waits for the next round by default (round %s)", async (round) => {
     const calls: string[] = [];
     vi.stubGlobal("fetch", vi.fn(async (input: string | URL | Request) => {
       const url = input instanceof Request ? input.url : String(input);
@@ -69,7 +69,51 @@ describe("await-review CLI protocol", () => {
     vi.spyOn(process.stderr, "write").mockReturnValue(true);
 
     expect(await runSubcommand("await-review", [])).toBe(0);
+    expect(calls.find((url) => url.includes("/api/review/await"))).toContain(`sinceRound=${round}`);
+  });
+
+  it.each([5, 0])("replays the latest cached round when --replay-last is passed (%s)", async (round) => {
+    const calls: string[] = [];
+    vi.stubGlobal("fetch", vi.fn(async (input: string | URL | Request) => {
+      const url = input instanceof Request ? input.url : String(input);
+      calls.push(url);
+      if (url.endsWith("/api/agent/register")) return registered();
+      if (url.endsWith("/api/review/status")) return status(round);
+      return released(round + 1);
+    }));
+    vi.spyOn(process.stdout, "write").mockReturnValue(true);
+    vi.spyOn(process.stderr, "write").mockReturnValue(true);
+
+    expect(await runSubcommand("await-review", ["--replay-last"])).toBe(0);
     expect(calls.find((url) => url.includes("/api/review/await"))).toContain(`sinceRound=${Math.max(0, round - 1)}`);
+  });
+
+  it("rejects combining --since and --replay-last and catches unknown options", async () => {
+    const stderr = vi.spyOn(console, "error").mockImplementation(() => {});
+    expect(await runSubcommand("await-review", ["--since", "2", "--replay-last"])).toBe(5);
+    expect(stderr).toHaveBeenCalledWith("Cannot combine --since and --replay-last.");
+    expect(await runSubcommand("await-review", ["--unknown-flag"])).toBe(5);
+  });
+
+  it("mockup await starts from status round by default and honors --since", async () => {
+    const calls: string[] = [];
+    vi.stubGlobal("fetch", vi.fn(async (input: string | URL | Request) => {
+      const url = input instanceof Request ? input.url : String(input);
+      calls.push(url);
+      if (url.endsWith("/api/mockup-review/status")) return status(4);
+      return new Response(
+        JSON.stringify({ status: "released", payload: { decision: "approved", round: 5 } }),
+        { status: 200 },
+      );
+    }));
+    vi.spyOn(console, "error").mockImplementation(() => {});
+
+    expect(await runSubcommand("mockup", ["await", "--timeout", "1"])).toBe(0);
+    expect(calls.find((url) => url.includes("/api/mockup-review/await"))).toContain("sinceRound=4");
+
+    calls.length = 0;
+    expect(await runSubcommand("mockup", ["await", "--since", "2", "--timeout", "1"])).toBe(0);
+    expect(calls.find((url) => url.includes("/api/mockup-review/await"))).toContain("sinceRound=2");
   });
 
   it.each(["-1", "junk", "1.5", "9007199254740992"])("rejects unsafe --since %s before registering or polling", async (since) => {

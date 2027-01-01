@@ -223,6 +223,30 @@ describe("buildReviewPayload", () => {
     expect(payload.body).toContain("file-level note");
   });
 
+  it("formats local replies into folded file-level comments", () => {
+    const payload = buildReviewPayload({
+      decision: "comment",
+      comments: [
+        c({
+          filePath: "z.ts",
+          lineNumber: 0,
+          body: "File overview note",
+          replies: [
+            {
+              id: "r1",
+              role: "agent",
+              model: "test-model",
+              body: "Good catch",
+              createdAt: 2,
+            },
+          ],
+        }),
+      ],
+    });
+    expect(payload.body).toContain("File overview note");
+    expect(payload.body).toContain("> **agent (test-model):** Good catch");
+  });
+
   it("includes commit_id when a reviewed head SHA is provided", () => {
     const payload = buildReviewPayload({
       decision: "comment",

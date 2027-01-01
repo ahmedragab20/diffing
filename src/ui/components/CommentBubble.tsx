@@ -22,7 +22,7 @@ import { useScopedCommentActions, type CommentActions } from "./CommentActionsPr
 
 interface CommentBubbleProps {
   comment: ReviewComment;
-  onDelete: (id: string) => void;
+  onDelete: (id: string) => void | Promise<unknown>;
 }
 
 function AvatarIcon({
@@ -64,9 +64,24 @@ function CommentBubbleContent({ comment, onDelete, actions }: CommentBubbleProps
   const [, setTick] = useState(0);
   const { resolveComment, unresolveComment, addReply, removeReply, editReply, applySuggestion, editComment } = actions;
   const [actionError, setActionError] = useState<string | null>(null);
+  const [statusBusy, setStatusBusy] = useState(false);
+  const statusBusyRef = useRef(false);
   const runStatusAction = async (action: () => void | Promise<unknown>) => {
-    try { await action(); } catch (error) {
-      setActionError(error instanceof Error ? error.message : "Could not update conversation");
+    if (statusBusyRef.current) return;
+    statusBusyRef.current = true;
+    setStatusBusy(true);
+    setActionError(null);
+    try {
+      await action();
+    } catch (error) {
+      setActionError(
+        error instanceof Error
+          ? error.message
+          : "Could not update conversation",
+      );
+    } finally {
+      statusBusyRef.current = false;
+      setStatusBusy(false);
     }
   };
   const isResolved = comment.status === "resolved";
@@ -105,7 +120,7 @@ function CommentBubbleContent({ comment, onDelete, actions }: CommentBubbleProps
   };
 
   const handleDeleteReply = (replyId: string) => {
-    removeReply?.(comment.id, replyId);
+    void runStatusAction(() => removeReply?.(comment.id, replyId));
   };
 
   const locationBits = (
@@ -246,6 +261,7 @@ function CommentBubbleContent({ comment, onDelete, actions }: CommentBubbleProps
                 draftKey={`edit:${comment.id}`}
                 initialBody={comment.body}
                 lineContent={comment.lineContent}
+                showSeverity={false}
                 onSubmit={async (newBody) => {
                   await editComment(comment.id, newBody);
                   setIsEditing(false);
@@ -335,7 +351,13 @@ function CommentBubbleContent({ comment, onDelete, actions }: CommentBubbleProps
                   <div className="comment-delete-confirm">
                     <button
                       className="comment-node-btn comment-node-btn-delete comment-delete-confirm-yes"
-                      onClick={() => onDelete(comment.id)}
+                      disabled={statusBusy}
+                      onClick={() => {
+                        void runStatusAction(async () => {
+                          await onDelete(comment.id);
+                          setDeleteConfirming(false);
+                        });
+                      }}
                       title="Confirm delete"
                       aria-label="Confirm delete comment"
                     >
@@ -524,6 +546,7 @@ function CommentBubbleContent({ comment, onDelete, actions }: CommentBubbleProps
                       <CommentForm
                         draftKey={`reply-edit:${comment.id}:${reply.id}`}
                         initialBody={reply.body}
+                        showSeverity={false}
                         onSubmit={async (body) => {
                           await editReply?.(comment.id, reply.id, body);
                           setEditingReplyId(null);
@@ -595,6 +618,7 @@ function CommentBubbleContent({ comment, onDelete, actions }: CommentBubbleProps
                 <button
                   className="btn btn-secondary btn-sm"
                   onClick={handleUnresolve}
+                  disabled={statusBusy}
                   aria-label="Unresolve conversation"
                 >
                   Unresolve
@@ -604,6 +628,7 @@ function CommentBubbleContent({ comment, onDelete, actions }: CommentBubbleProps
               <button
                 className="btn btn-secondary btn-sm"
                 onClick={handleResolve}
+                disabled={statusBusy}
                 aria-label="Resolve conversation"
               >
                 Resolve conversation
@@ -616,6 +641,7 @@ function CommentBubbleContent({ comment, onDelete, actions }: CommentBubbleProps
           <div className="comment-reply-composer">
             <CommentForm
               draftKey={`reply:${comment.id}`}
+              showSeverity={false}
               onSubmit={async (body) => {
                 await addReply(comment.id, body);
                 setIsReplying(false);

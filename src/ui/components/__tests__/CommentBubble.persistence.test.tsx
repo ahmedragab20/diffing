@@ -16,6 +16,7 @@ const mocks = vi.hoisted(() => ({
 
 const formState = vi.hoisted(() => ({
   submit: undefined as ((body: string) => void | Promise<unknown>) | undefined,
+  showSeverity: undefined as boolean | undefined,
 }));
 
 vi.mock("../../hooks/useComments", () => ({
@@ -29,10 +30,13 @@ vi.mock("../Markdown", () => ({
 vi.mock("../CommentForm", () => ({
   CommentForm: ({
     onSubmit,
+    showSeverity,
   }: {
     onSubmit: (body: string) => void | Promise<unknown>;
+    showSeverity?: boolean;
   }) => {
     formState.submit = onSubmit;
+    formState.showSeverity = showSeverity;
     return <div data-testid="form" />;
   },
 }));
@@ -134,5 +138,29 @@ describe("CommentBubble persistence", () => {
       await submission;
     });
     expect(screen.queryByTestId("form")).not.toBeInTheDocument();
+    expect(formState.showSeverity).toBe(false);
+  });
+
+  it("hides severity on comment edit and reply forms", () => {
+    const { unmount } = render(<CommentBubble comment={comment()} onDelete={vi.fn()} />);
+
+    fireEvent.click(screen.getByRole("button", { name: "Edit comment" }));
+    expect(formState.showSeverity).toBe(false);
+    unmount();
+
+    formState.showSeverity = undefined;
+    render(<CommentBubble comment={comment()} onDelete={vi.fn()} />);
+    fireEvent.click(screen.getByRole("button", { name: "Write a reply" }));
+    expect(formState.showSeverity).toBe(false);
+  });
+
+  it("routes delete confirmation through runStatusAction and shows NoticeDialog on rejection", async () => {
+    const onDelete = vi.fn().mockRejectedValue(new Error("delete failed"));
+    render(<CommentBubble comment={comment()} onDelete={onDelete} />);
+
+    fireEvent.click(screen.getByRole("button", { name: "Delete comment" }));
+    fireEvent.click(screen.getByRole("button", { name: "Confirm delete comment" }));
+
+    expect(await screen.findByRole("alertdialog", { name: "Could not update conversation" })).toHaveTextContent("delete failed");
   });
 });

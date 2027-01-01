@@ -63,15 +63,8 @@ export function FileSearchBar({
     }
   }
 
-  /**
-   * Typing happens while the input still has focus after a match jump scrolled
-   * the card away (Enter never blurs). `block:'nearest'` brings the field back
-   * into view with the minimal scroll — and does nothing when it is already
-   * visible — so every keystroke keeps the search bar on screen.
-   */
   const handleChange = (e: React.ChangeEvent<HTMLInputElement>) => {
     onQueryChange(e.target.value)
-    inputRef.current?.scrollIntoView({ block: 'nearest', behavior: 'auto' })
   }
 
   const total = hits.length

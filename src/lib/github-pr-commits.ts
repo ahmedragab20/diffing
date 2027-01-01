@@ -1,7 +1,9 @@
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import {
+  assembleFileDiffBlock,
   ghHostnameArgs,
+  isPrDiffTooLargeError,
   parseGhPaginatedJson,
   type ResolvedPr,
 } from "./github.js";
@@ -89,6 +91,19 @@ export async function fetchPrCommits(
   ) {
     throw new PrCommitsChangedError();
   }
+  if (pr.commits > 250) {
+    const verify = await execFileAsync(
+      "gh",
+      [
+        "api",
+        ...ghHostnameArgs(resolved),
+        `${base}/pulls/${resolved.pullNumber}`,
+      ],
+      options
+    );
+    const latestPr = JSON.parse(verify.stdout);
+    if (latestPr.head?.sha !== headSha) throw new PrCommitsChangedError();
+  }
   return { headSha, commits, total: pr.commits, complete };
 }
 
@@ -101,18 +116,45 @@ export async function fetchPrCommitDiff(
   const endpoint = `repos/${encodeURIComponent(
     resolved.owner
   )}/${encodeURIComponent(resolved.repo)}/commits/${sha}`;
-  const { stdout } = await execFileAsync(
-    "gh",
-    [
-      "api",
-      ...ghHostnameArgs(resolved),
-      endpoint,
-      "-H",
-      "Accept: application/vnd.github.diff",
-    ],
-    options
-  );
-  if (stdout.trim() && !stdout.startsWith("diff --git "))
-    throw new Error("GitHub did not return a commit diff");
-  return stdout;
+  try {
+    const { stdout } = await execFileAsync(
+      "gh",
+      [
+        "api",
+        ...ghHostnameArgs(resolved),
+        endpoint,
+        "-H",
+        "Accept: application/vnd.github.diff",
+      ],
+      options
+    );
+    if (stdout.trim() && !stdout.startsWith("diff --git "))
+      throw new Error("GitHub did not return a commit diff");
+    return stdout;
+  } catch (error) {
+    const e = error as { stderr?: string; message?: string };
+    const text = `${e.stderr ?? ""} ${e.message ?? ""}`;
+    if (
+      isPrDiffTooLargeError(error) ||
+      /\bHTTP\s+406\b/i.test(text) ||
+      /too[_ ]large/i.test(text)
+    ) {
+      const { stdout } = await execFileAsync(
+        "gh",
+        ["api", ...ghHostnameArgs(resolved), endpoint],
+        { ...options, maxBuffer: 100 * 1024 * 1024 }
+      );
+      const parsed = JSON.parse(stdout) as { files?: unknown[] };
+      if (!Array.isArray(parsed.files)) {
+        throw new Error("GitHub did not return commit files");
+      }
+      const blocks: string[] = [];
+      for (const file of parsed.files) {
+        const block = assembleFileDiffBlock(file);
+        if (block) blocks.push(block);
+      }
+      return blocks.join("\n");
+    }
+    throw error;
+  }
 }

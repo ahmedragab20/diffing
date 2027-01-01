@@ -277,6 +277,86 @@ describe('useEditSessions', () => {
     expect(session?.error).toBe(null)
   })
 
+  it('saveEdit shifts multi-line startLineNumber by delta, clamps >= 1, and omits when collapsed to single line', async () => {
+    mockApi({ content: 'seed', hash: 'base-hash' })
+    const { result } = renderHook((p) => useEditSessions(p), { initialProps: hookProps(false) })
+    await act(async () => {
+      await result.current.enterEdit('a/b.ts')
+    })
+
+    const multiShift: ReviewComment = {
+      ...reviewComment,
+      id: 'm1',
+      startLineNumber: 5,
+      lineNumber: 8,
+    }
+    const multiClamp: ReviewComment = {
+      ...reviewComment,
+      id: 'm2',
+      startLineNumber: 2,
+      lineNumber: 4,
+    }
+    const multiCollapse: ReviewComment = {
+      ...reviewComment,
+      id: 'm3',
+      startLineNumber: 2,
+      lineNumber: 4,
+    }
+    const annotations = [
+      { side: 'additions', lineNumber: 11, metadata: multiShift },
+      { side: 'additions', lineNumber: 2, metadata: multiClamp },
+      { side: 'additions', lineNumber: 1, metadata: multiCollapse },
+    ]
+    act(() => {
+      result.current.handleEditChange('a/b.ts', { contents: 'edited' } as any, annotations as any)
+    })
+    await act(async () => {
+      await result.current.saveEdit('a/b.ts')
+    })
+
+    const saveCall = mockFetch.mock.calls.find(([u]) => String(u) === '/api/edit-save')
+    expect(JSON.parse(saveCall![1].body).anchorUpdates).toEqual([
+      { id: 'm1', side: 'additions', lineNumber: 11, startLineNumber: 8 },
+      { id: 'm2', side: 'additions', lineNumber: 2, startLineNumber: 1 },
+      { id: 'm3', side: 'additions', lineNumber: 1 },
+    ])
+  })
+
+  it('saveEdit HTTP 500 with fileSaved updates baseHash, seedContent, dirty while surfacing error', async () => {
+    mockApi({
+      content: 'seed',
+      hash: 'base-hash',
+      saveResponse: () =>
+        Promise.resolve({
+          ok: false,
+          status: 500,
+          json: () =>
+            Promise.resolve({
+              error: 'File saved, but comment anchors could not all be updated',
+              fileSaved: true,
+              hash: 'new-disk-hash',
+            }),
+        }),
+    })
+    const { result } = renderHook((p) => useEditSessions(p), { initialProps: hookProps(false) })
+    await act(async () => {
+      await result.current.enterEdit('a/b.ts')
+    })
+    act(() => {
+      result.current.handleEditChange('a/b.ts', { contents: 'edited' } as any)
+    })
+    await act(async () => {
+      await result.current.saveEdit('a/b.ts')
+    })
+
+    const session = result.current.sessions.get('a/b.ts')
+    expect(session?.baseHash).toBe('new-disk-hash')
+    expect(session?.seedContent).toBe('edited')
+    expect(session?.dirty).toBe(false)
+    expect(session?.saving).toBe(false)
+    expect(session?.error).toBe('File saved, but comment anchors could not all be updated')
+  })
+
   it('typing while save is pending preserves the later draft as dirty', async () => {
     let resolveSave!: () => void
     const saveDone = new Promise<void>((resolve) => { resolveSave = resolve })

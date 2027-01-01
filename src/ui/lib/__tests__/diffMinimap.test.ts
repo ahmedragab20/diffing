@@ -35,6 +35,7 @@ describe("buildMinimapSegments", () => {
     );
     expect(segs).toHaveLength(1);
     expect(segs[0].kind).toBe("add");
+    expect(segs[0].side).toBe("additions");
     expect(segs[0].line).toBe(10);
     expect(segs[0].index).toBe(1);
     expect(segs[0].additions).toBe(5);
@@ -49,6 +50,7 @@ describe("buildMinimapSegments", () => {
       file([{ deletionStart: 3, deletionCount: 2, additionCount: 0 }]),
     );
     expect(segs[0].kind).toBe("del");
+    expect(segs[0].side).toBe("deletions");
     expect(segs[0].line).toBe(3);
     expect(segs[0].rangeLabel).toBe("L3–4");
   });
@@ -126,6 +128,7 @@ index 5555555..6666666 100644
       expect(segs[0].additions).toBe(1);
       expect(segs[0].deletions).toBe(1);
       expect(segs[0].kind).toBe("change");
+      expect(segs[0].side).toBe("additions");
       expect(segs[0].rangeLabel).toBe("L1–3");
     });
   });

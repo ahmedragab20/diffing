@@ -31,8 +31,8 @@ interface PrReviewToolbarProps {
   onOpenSearch: () => void;
   onRefresh: () => void;
   refreshing: boolean;
-  onEditComment: (id: string, body: string) => void;
-  onDeleteComment: (id: string) => void;
+  onEditComment: (id: string, body: string) => void | Promise<unknown>;
+  onDeleteComment: (id: string) => void | Promise<unknown>;
   onSubmitted?: (result: SubmitPrReviewResult) => void;
   onOpenAiAssistant?: () => void;
 }
@@ -68,7 +68,7 @@ export function PrReviewToolbar({
         </button>
         <button
           className="pr-toolbar-back"
-          onClick={() => navigate("/")}
+          onClick={() => navigate("/?local=1")}
           title="Back to local review"
           aria-label="Back to local review"
         >

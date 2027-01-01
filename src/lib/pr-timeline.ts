@@ -97,7 +97,12 @@ export function buildPrTimeline(session: PrTimelineSource): PrTimelineItem[] {
   return items.sort((a, b) => {
     if (a.kind === "pr-description" && b.kind !== "pr-description") return -1;
     if (a.kind !== "pr-description" && b.kind === "pr-description") return 1;
-    return (a.createdAt || "").localeCompare(b.createdAt || "");
+    const ta = a.createdAt || "";
+    const tb = b.createdAt || "";
+    if (!ta && !tb) return 0;
+    if (!ta) return 1;
+    if (!tb) return -1;
+    return ta.localeCompare(tb);
   });
 }
 

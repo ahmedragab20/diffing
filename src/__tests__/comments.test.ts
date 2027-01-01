@@ -153,6 +153,44 @@ for (const suite of suites) {
         expect(comment.body).toBe('Only body changed')
         expect(comment.status).toBe('open')
       })
+
+      it('deletes startLineNumber when cleared or equal to lineNumber', async () => {
+        await store.add(makeComment({ id: 'c1', lineNumber: 10, startLineNumber: 6 }))
+        const cleared = await store.update('c1', { startLineNumber: undefined })
+        expect(cleared).not.toBeNull()
+        expect('startLineNumber' in cleared!).toBe(false)
+
+        await store.update('c1', { lineNumber: 10, startLineNumber: 6 })
+        const collapsed = await store.update('c1', { lineNumber: 8, startLineNumber: 8 })
+        expect('startLineNumber' in collapsed!).toBe(false)
+
+        await store.update('c1', { lineNumber: 10, startLineNumber: 6 })
+        const shrunk = await store.update('c1', { lineNumber: 6 })
+        expect('startLineNumber' in shrunk!).toBe(false)
+      })
+    })
+
+    describe('updateAnchors', () => {
+      it('atomically updates present comments, skips missing IDs, and collapses startLineNumber', async () => {
+        await store.add(makeComment({ id: 'c1', lineNumber: 10, startLineNumber: 6 }))
+        await store.add(makeComment({ id: 'c2', lineNumber: 20, startLineNumber: 18 }))
+
+        const res = await store.updateAnchors([
+          { id: 'c1', side: 'deletions', lineNumber: 12, startLineNumber: 12 },
+          { id: 'c2', lineNumber: 25, startLineNumber: undefined },
+          { id: 'missing', lineNumber: 99 },
+        ])
+        expect(res).toEqual({ updated: 2, skipped: 1 })
+
+        const all = await store.getAll()
+        const c1 = all.find((c) => c.id === 'c1')!
+        const c2 = all.find((c) => c.id === 'c2')!
+        expect(c1.side).toBe('deletions')
+        expect(c1.lineNumber).toBe(12)
+        expect('startLineNumber' in c1).toBe(false)
+        expect(c2.lineNumber).toBe(25)
+        expect('startLineNumber' in c2).toBe(false)
+      })
     })
 
     describe('remove', () => {
@@ -227,6 +265,24 @@ for (const suite of suites) {
       it('returns 0 when there are no comments at all', async () => {
         const n = await store.resolveAllOpen()
         expect(n).toBe(0)
+      })
+    })
+
+    describe('updateAnchors', () => {
+      it('shifts line ranges, clears collapsed startLineNumber, and skips missing ids', async () => {
+        await store.add(makeComment({ id: 'c1', startLineNumber: 10, lineNumber: 12 }))
+        const res = await store.updateAnchors([
+          { id: 'c1', side: 'additions', lineNumber: 15, startLineNumber: 13 },
+          { id: 'missing', lineNumber: 2 },
+        ])
+        expect(res).toEqual({ updated: 1, skipped: 1 })
+        let updated = (await store.getAll()).find((c) => c.id === 'c1')
+        expect(updated?.startLineNumber).toBe(13)
+        expect(updated?.lineNumber).toBe(15)
+
+        await store.updateAnchors([{ id: 'c1', lineNumber: 15, startLineNumber: 15 }])
+        updated = (await store.getAll()).find((c) => c.id === 'c1')
+        expect(updated?.startLineNumber).toBeUndefined()
       })
     })
   })

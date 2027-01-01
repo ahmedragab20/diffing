@@ -101,4 +101,12 @@ describe("FileCommentStore durability", () => {
     await expect(new FileCommentStore(tempDir).add(comment)).resolves.toEqual(comment);
     await expect(new FileCommentStore(tempDir).getAll()).resolves.toEqual([comment]);
   });
+
+  it("defaults missing replies to [] for legacy comment files", async () => {
+    const { replies: _ignored, ...legacy } = comment;
+    writeFileSync(join(tempDir, "comments.json"), JSON.stringify([legacy]));
+    await expect(new FileCommentStore(tempDir).getAll()).resolves.toEqual([
+      { ...legacy, replies: [] },
+    ]);
+  });
 });

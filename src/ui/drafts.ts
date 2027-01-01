@@ -1,4 +1,9 @@
-import { getUiStateItem, setUiStateItem, removeUiStateItem } from './utils/uiState'
+import {
+  getUiStateItem,
+  setUiStateItem,
+  removeUiStateItem,
+  registerUiStateBeforeFlush,
+} from './utils/uiState'
 
 interface DraftEntry {
   body: string
@@ -48,8 +53,7 @@ export function setDraft(body: string, ...parts: string[]): void {
   }, 500)
 }
 
-export function saveDraftNow(body: string, ...parts: string[]): void {
-  const key = makeKey(...parts)
+function writeDraftByKey(key: string, body: string): void {
   cancelPending(key)
   try {
     if (body.trim()) {
@@ -61,6 +65,18 @@ export function saveDraftNow(body: string, ...parts: string[]): void {
     /* ignore */
   }
 }
+
+export function saveDraftNow(body: string, ...parts: string[]): void {
+  writeDraftByKey(makeKey(...parts), body)
+}
+
+export function flushDraftsNow(): void {
+  for (const [key, body] of Object.entries(pendingBodies)) {
+    writeDraftByKey(key, body)
+  }
+}
+
+registerUiStateBeforeFlush(flushDraftsNow)
 
 export function clearDraft(...parts: string[]): void {
   const key = makeKey(...parts)

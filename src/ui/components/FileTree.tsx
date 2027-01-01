@@ -97,9 +97,13 @@ export const FileTree = memo(function FileTree({
     [files],
   );
 
+  const draftExtensionsRef = useRef(draftExtensions);
+  draftExtensionsRef.current = draftExtensions;
+
   const commitExtensions = useCallback(
     (next: string[]) => {
       const normalized = normalizeExtensions(next);
+      draftExtensionsRef.current = normalized;
       setDraftExtensions(normalized);
       onApplyExtensions?.(normalized);
     },
@@ -108,17 +112,16 @@ export const FileTree = memo(function FileTree({
 
   const toggleDraftExtension = useCallback(
     (ext: string) => {
-      setDraftExtensions((prev) => {
-        const set = new Set(prev);
-        if (set.has(ext)) set.delete(ext);
-        else set.add(ext);
-        const next = normalizeExtensions([...set]);
-        // Small diffs: apply live so multi-select still feels instant.
-        if (!needsApply) {
-          onApplyExtensions?.(next);
-        }
-        return next;
-      });
+      const set = new Set(draftExtensionsRef.current);
+      if (set.has(ext)) set.delete(ext);
+      else set.add(ext);
+      const next = normalizeExtensions([...set]);
+      draftExtensionsRef.current = next;
+      setDraftExtensions(next);
+      // Small diffs: apply live so multi-select still feels instant.
+      if (!needsApply) {
+        onApplyExtensions?.(next);
+      }
     },
     [needsApply, onApplyExtensions],
   );
@@ -241,6 +244,10 @@ export const FileTree = memo(function FileTree({
   );
 
   const syncingSelection = useRef(false);
+  const activeFileRef = useRef(activeFile);
+  activeFileRef.current = activeFile;
+  const onFileClickRef = useRef(onFileClick);
+  onFileClickRef.current = onFileClick;
   const { model } = useFileTree({
     paths,
     fileTreeSearchMode: "hide-non-matches",
@@ -253,22 +260,35 @@ export const FileTree = memo(function FileTree({
       if (
         !syncingSelection.current &&
         selectedPaths.length > 0 &&
-        selectedPaths[0] !== activeFile
+        selectedPaths[0] !== activeFileRef.current
       ) {
-        onFileClick(selectedPaths[0]);
+        onFileClickRef.current(selectedPaths[0]);
       }
     },
   });
 
-  // Synchronize paths update on model
+  // Synchronize paths update on model only when serialized paths actually change
+  const pathsKey = useMemo(() => paths.join("\0"), [paths]);
+  const lastResetRef = useRef<{ model: typeof model; key: string } | null>({
+    model,
+    key: pathsKey,
+  });
   useEffect(() => {
+    if (
+      lastResetRef.current &&
+      lastResetRef.current.model === model &&
+      lastResetRef.current.key === pathsKey
+    ) {
+      return;
+    }
+    lastResetRef.current = { model, key: pathsKey };
     model.resetPaths(paths, { initialExpandedPaths: expandedPaths });
-  }, [paths, expandedPaths, model]);
+  }, [pathsKey, paths, expandedPaths, model]);
 
-  // Synchronize git status and force redraw of decorations when comments/viewed states change
+  // Synchronize git status and force redraw of decorations when comments/viewed/since-last states change
   useEffect(() => {
     model.setGitStatus(gitStatus);
-  }, [gitStatus, commentCounts, viewedFiles, model]);
+  }, [gitStatus, commentCounts, viewedFiles, sinceLastFiles, model]);
 
   // Synchronize activeFile selection and viewport scroll
   useEffect(() => {

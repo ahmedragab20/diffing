@@ -49,6 +49,7 @@ import { HapticsProvider } from "../hooks/useHaptics";
 import { useDiffReviewKeymaps } from "../hooks/useDiffReviewKeymaps";
 import { useSearchSession } from "../hooks/useSearchSession";
 import { buildChangedLineKeys, buildDiffFileSet } from "../lib/diffIndex";
+import { reconcileDiffFiles } from "../lib/reconcileDiffFiles";
 import {
   parseExtensionFilter,
   matchesExtensionFilter,
@@ -135,18 +136,17 @@ export function PrReviewApp() {
     comments,
     addComment,
     removeComment,
-    updateComment,
     addReply,
     resolveComment,
     unresolveComment,
     editComment,
-
   } = usePrComments(sessionLoaded && !!session);
   const {
     patch: fullPatch,
     prHeadSha,
     prMergeBaseSha,
     loading: fullLoading,
+    refreshing: fullRefreshing,
     error: fullError,
     retry: retryFullDiff,
   } = useDiff({ staged: false, untracked: false }, sessionLoaded && !!session);
@@ -217,11 +217,15 @@ export function PrReviewApp() {
 
   useApplyFonts(loaded, settings.uiFont, settings.monoFont);
 
+  const prevFilesRef = useRef<FileDiffMetadata[]>([]);
   const files = useMemo<FileDiffMetadata[]>(() => {
-    if (!patch) return [];
+    if (!patch) {
+      prevFilesRef.current = [];
+      return [];
+    }
     try {
       const seen = new Set<string>();
-      return parsePatchFiles(patch)
+      const parsed = parsePatchFiles(patch)
         .flatMap((part) => part.files)
         .filter((file) => {
           if (seen.has(file.name)) return false;
@@ -229,6 +233,9 @@ export function PrReviewApp() {
           return true;
         })
         .sort(sortFilesByName);
+      const reconciled = reconcileDiffFiles(prevFilesRef.current, parsed);
+      prevFilesRef.current = reconciled;
+      return reconciled;
     } catch {
       return [];
     }
@@ -315,6 +322,8 @@ export function PrReviewApp() {
     activeFile,
     setActiveFile,
     explicitActiveFileRef,
+    undefined,
+    !loading,
   );
 
   type DraftAnnotation = {
@@ -762,6 +771,13 @@ export function PrReviewApp() {
     });
   }, [activeFile]);
 
+  const overlayOpen =
+    palette.open ||
+    shortcutsHelpOpen ||
+    themeModalOpen ||
+    uiFontModalOpen ||
+    monoFontModalOpen;
+
   const keymapActions = useMemo(
     () => ({
       onNavigateFile: navigateFile,
@@ -807,11 +823,19 @@ export function PrReviewApp() {
         : undefined,
       // Escape while a find-in-file bar is open closes ONLY the search — even
       // when the bar's input is not focused — never anything else.
-      onCloseFileSearch: fileSearch.filePath ? fileSearch.close : undefined,
-      onNextSearchHit: nextHit,
-      onPrevSearchHit: prevHit,
+      onCloseFileSearch:
+        !overlayOpen && fileSearch.filePath ? fileSearch.close : undefined,
+      onNextSearchHit: fileSearch.filePath ? fileSearch.next : nextHit,
+      onPrevSearchHit: fileSearch.filePath ? fileSearch.prev : prevHit,
       onOpenTheme: () => setThemeModalOpen(true),
       onOpenShortcuts: () => setShortcutsHelpOpen(true),
+      onOpenSendReview: overlayOpen
+        ? undefined
+        : () => {
+            document
+              .querySelector<HTMLButtonElement>(".pr-review-toolbar .send-review-btn")
+              ?.click();
+          },
       onToggleAiAssistant: toggleAiAssistant,
       onOpenAiNewConversation: openAiNewConversation,
       onAskAboutActiveFile: askAboutFile,
@@ -831,6 +855,9 @@ export function PrReviewApp() {
       activeFile,
       fileSearch,
       fileSearch.filePath,
+      fileSearch.next,
+      fileSearch.prev,
+      overlayOpen,
       nextHit,
       prevHit,
       toggleAiAssistant,
@@ -849,7 +876,7 @@ export function PrReviewApp() {
           Start one with <code>diffing &quot;gh pr 1234&quot;</code> or{" "}
           <code>diffing --gh-pr 1234</code> from inside the repo.
         </p>
-        <button className="btn btn-sm" onClick={() => navigate("/")}>
+        <button className="btn btn-sm" onClick={() => navigate("/?local=1")}>
           Back to local review
         </button>
       </div>
@@ -952,7 +979,7 @@ export function PrReviewApp() {
           }}
           onRefresh={() => refreshPr.mutate()}
           refreshing={refreshPr.isPending}
-          onEditComment={(id, body) => updateComment({ id, body })}
+          onEditComment={editComment}
           onDeleteComment={removeComment}
           onSubmitted={setSubmissionToast}
           onOpenAiAssistant={() => setAiRailOpen(true)}
@@ -1083,9 +1110,16 @@ export function PrReviewApp() {
                 items={timelinePage}
                 total={timelineItems.length}
                 cursor={timelineCursor}
+                pageSize={timelinePageSize}
                 onPage={setTimelineCursor}
               />
-              <PrConversationInbox comments={inboxComments} />
+              <PrConversationInbox
+                comments={inboxComments}
+                onReply={replyToExisting}
+                onEdit={editExisting}
+                onDelete={deleteExisting}
+                onSetResolved={setExistingThreadResolved}
+              />
               {(session.existingComments?.length ?? 0) > 0 && (
                 <div className="pr-existing-summary">
                   <MessageCircle size={13} />
@@ -1121,9 +1155,18 @@ export function PrReviewApp() {
                   <button
                     type="button"
                     className="btn btn-sm"
+                    disabled={
+                      selectedSha
+                        ? commitReview.diffFetching
+                        : fullLoading || fullRefreshing
+                    }
                     onClick={() => selectedSha ? void commitReview.retryDiff() : retryFullDiff()}
                   >
-                    Retry diff
+                    {(selectedSha
+                      ? commitReview.diffFetching
+                      : fullLoading || fullRefreshing)
+                      ? "Retrying…"
+                      : "Retry diff"}
                   </button>
                 )}
               </div>
@@ -1313,8 +1356,9 @@ const PrDiffSurface = memo(function PrDiffSurface({
     startLineNumber?: number;
     lineContent: string;
     body: string;
-  }) => void;
-  onDeleteComment: (id: string) => void;
+    severity?: ReviewComment["severity"];
+  }) => void | Promise<unknown>;
+  onDeleteComment: (id: string) => void | Promise<unknown>;
   onViewedChange: (filePath: string, viewed: boolean) => void;
   onReplyExisting: (commentId: number, body: string) => Promise<void>;
   onEditExisting: (commentId: number, body: string) => Promise<void>;
@@ -1327,7 +1371,7 @@ const PrDiffSurface = memo(function PrDiffSurface({
   const handleAddComment = useCallback<
     NonNullable<ComponentProps<typeof DiffViewer>["onAddComment"]>
   >(
-    (filePath, side, lineNumber, lineContent, body, startLineNumber) =>
+    (filePath, side, lineNumber, lineContent, body, startLineNumber, severity) =>
       onAddComment({
         filePath,
         side,
@@ -1335,6 +1379,7 @@ const PrDiffSurface = memo(function PrDiffSurface({
         lineContent,
         body,
         startLineNumber,
+        severity,
       }),
     [onAddComment],
   );

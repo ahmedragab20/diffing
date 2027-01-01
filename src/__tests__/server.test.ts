@@ -1,5 +1,7 @@
 // @vitest-environment node
-import { describe, it, expect, beforeEach, vi } from "vitest";
+import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import type { Hono } from "hono";
 import type { CommentStore } from "../lib/comments.js";
 import type { PrSession } from "../lib/pr-session.js";
@@ -54,6 +56,7 @@ vi.mock("../lib/git.js", () => ({
   getProjectStorageDir: mockGetProjectStorageDir,
   getShowDiff: mockGetShowDiff,
   getCommitSeriesSummary: mockGetCommitSeriesSummary,
+  isValidCommitSha: (value: string) => /^[0-9a-f]{4,64}$/i.test(value),
 }));
 
 vi.mock("../lib/settings.js", () => ({
@@ -137,6 +140,26 @@ class MockCommentStore implements CommentStore {
     if (!c) return null;
     Object.assign(c, fields);
     return c;
+  }
+  async updateAnchors(updates: Array<{ id: string; side?: string; lineNumber: number; startLineNumber?: number }>) {
+    let updated = 0;
+    let skipped = 0;
+    for (const anchor of updates) {
+      const c = this.comments.find((x) => x.id === anchor.id);
+      if (!c) {
+        skipped++;
+        continue;
+      }
+      if (anchor.side !== undefined) c.side = anchor.side;
+      c.lineNumber = anchor.lineNumber;
+      if (anchor.startLineNumber === undefined || anchor.startLineNumber === anchor.lineNumber) {
+        delete c.startLineNumber;
+      } else {
+        c.startLineNumber = anchor.startLineNumber;
+      }
+      updated++;
+    }
+    return { updated, skipped };
   }
   async resolveAllOpen(): Promise<number> {
     let n = 0;
@@ -304,7 +327,9 @@ describe("server", () => {
         );
         expect(mockGetGitDiffAsync).toHaveBeenCalledWith({
           staged: false,
+          unstaged: true,
           untracked: false,
+          modifierArgs: [],
         });
       });
 
@@ -324,7 +349,9 @@ describe("server", () => {
 
         expect(mockGetGitDiffAsync).toHaveBeenCalledWith({
           staged: true,
+          unstaged: true,
           untracked: false,
+          modifierArgs: [],
         });
       });
 
@@ -379,6 +406,28 @@ describe("server", () => {
         const body = await res.json();
         expect(body.customMode).toBe(true);
         expect(mockGetCustomGitDiffAsync).toHaveBeenCalledWith(["HEAD~3"]);
+      });
+
+      it("locks --staged startup scope against UI staged/untracked overrides", async () => {
+        const { createApp } = await import("../server.js");
+        const { parseDiffOptions } = await import("../lib/diff-options.js");
+        const diffOpts = parseDiffOptions(["--staged"]);
+        const stagedApp = createApp(clientDir, diffOpts, mockStore);
+        mockGetGitDiffAsync.mockResolvedValue("staged patch");
+
+        const res = await stagedApp.fetch(
+          new Request("http://localhost/api/diff?staged=false&untracked=true"),
+        );
+        expect(res.status).toBe(200);
+        const body = await res.json();
+        expect(body.customMode).toBe(true);
+        expect(mockGetGitDiffAsync).toHaveBeenCalledWith(
+          expect.objectContaining({
+            staged: true,
+            unstaged: false,
+            untracked: false,
+          }),
+        );
       });
 
       describe("show mode", () => {
@@ -1078,6 +1127,23 @@ diff --git a/gone.ts b/gone.ts
         expect(res.headers.get("Content-Type")).toBe("application/javascript");
         expect(await res.text()).toBe("content");
       });
+
+      it("rejects flag-like revision query params with 400 on file-content and file-text", async () => {
+        mockGetFileContent.mockClear();
+        const r1 = await app.fetch(
+          new Request(
+            "http://localhost/api/file-content?path=a.ts&version=new&revision=--output=/tmp/x",
+          ),
+        );
+        expect(r1.status).toBe(400);
+        const r2 = await app.fetch(
+          new Request(
+            "http://localhost/api/file-text?path=a.ts&version=new&revision=--format=INJECTED",
+          ),
+        );
+        expect(r2.status).toBe(400);
+        expect(mockGetFileContent).not.toHaveBeenCalled();
+      });
     });
 
     describe("GET /api/settings", () => {
@@ -1143,6 +1209,21 @@ diff --git a/gone.ts b/gone.ts
     });
 
     describe("viewed files", () => {
+      let viewedDir = "";
+
+      beforeEach(async () => {
+        const { mkdtempSync } = await import("node:fs");
+        viewedDir = mkdtempSync(join(tmpdir(), "diffing-server-viewed-"));
+        mockGetProjectStorageDir.mockReturnValue(viewedDir);
+        const { createApp } = await import("../server.js");
+        app = createApp(clientDir, DEFAULTS, mockStore);
+      });
+
+      afterEach(async () => {
+        const { rmSync } = await import("node:fs");
+        rmSync(viewedDir, { recursive: true, force: true });
+      });
+
       it("starts empty", async () => {
         expect(
           await (

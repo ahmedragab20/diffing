@@ -204,8 +204,17 @@ describe('useFileMention — IME composition safety', () => {
   it('still handles the key once composition has ended', async () => {
     const { result } = await openMention()
     expect(result.current.isOpen).toBe(true)
-    const event = keyEvent('Escape', { isComposing: false })
+    const stopImmediatePropagation = vi.fn()
+    const stopPropagation = vi.fn()
+    const event = {
+      key: 'Escape',
+      preventDefault: vi.fn(),
+      stopPropagation,
+      nativeEvent: { isComposing: false, stopImmediatePropagation } as unknown as KeyboardEvent,
+    } as unknown as React.KeyboardEvent
     expect(result.current.handleKeyDown(event)).toBe(true)
     expect(event.preventDefault).toHaveBeenCalled()
+    expect(stopPropagation).toHaveBeenCalled()
+    expect(stopImmediatePropagation).toHaveBeenCalled()
   })
 })

@@ -1,4 +1,4 @@
-import { lazy, Suspense, useEffect, useState } from "react";
+import { lazy, Suspense, useEffect, useRef, useState } from "react";
 import { BrandMark } from "./components/BrandMark";
 import { DiffNavigationStatus } from "./components/DiffNavigationStatus";
 import { navigate, useRoutePath } from "./router";
@@ -25,18 +25,28 @@ const PrReviewApp = lazy(() =>
  * Also hydrates UI State asynchronously on initial mount with a polished
  * loading surface.
  */
+function hasLocalOverride(): boolean {
+	if (typeof window === "undefined") return false;
+	return new URLSearchParams(window.location.search).get("local") === "1";
+}
+
 export function Root() {
 	const path = useRoutePath();
 	const [loaded, setLoaded] = useState(false);
 	// When the server is in PR mode but the user landed on `/` (bookmark, stale
-	// tab, or an older CLI that opened the root URL), redirect to `/gh/pr` so
-	// <PrReviewApp> mounts instead of the local review surface.
-	const [prRedirectChecked, setPrRedirectChecked] = useState(
-		() =>
-			path === "/gh/pr" ||
+	// tab, or an older CLI that opened the root URL), redirect to `/gh/pr` on
+	// initial mount so <PrReviewApp> mounts without flashing <App>. Explicit
+	// navigation via `/?local=1` skips the redirect and avoids bouncing back.
+	const initialRedirectCheckedRef = useRef(
+		path === "/gh/pr" ||
 			path.startsWith("/gh/pr/") ||
 			path.startsWith("/plan") ||
-			path.startsWith("/mockup"),
+			path.startsWith("/mockup") ||
+			path !== "/" ||
+			hasLocalOverride(),
+	);
+	const [prRedirectChecked, setPrRedirectChecked] = useState(
+		initialRedirectCheckedRef.current,
 	);
 
 	useEffect(() => {
@@ -46,16 +56,12 @@ export function Root() {
 	}, []);
 
 	useEffect(() => {
-		if (
-			path === "/gh/pr" ||
-			path.startsWith("/gh/pr/") ||
-			path.startsWith("/plan") ||
-			path.startsWith("/mockup")
-		) {
+		if (initialRedirectCheckedRef.current) {
 			setPrRedirectChecked(true);
 			return;
 		}
-		if (path !== "/") {
+		if (path !== "/" || hasLocalOverride()) {
+			initialRedirectCheckedRef.current = true;
 			setPrRedirectChecked(true);
 			return;
 		}
@@ -76,7 +82,10 @@ export function Root() {
 				// Network blip — stay on local review.
 			})
 			.finally(() => {
-				if (!cancelled) setPrRedirectChecked(true);
+				if (!cancelled) {
+					initialRedirectCheckedRef.current = true;
+					setPrRedirectChecked(true);
+				}
 			});
 		return () => {
 			cancelled = true;

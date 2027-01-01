@@ -2,6 +2,7 @@
 import { describe, expect, it } from 'vitest'
 import {
   fileContentFromPatch,
+  fileSideContentFromPatch,
   isCommentOutdated,
   markOutdatedComments,
   stripDiffMarkers,
@@ -201,5 +202,52 @@ describe('fileContentFromPatch', () => {
     })
     const out = markOutdatedComments([comment], new Map([['app/x.ts', content]]))
     expect(out[0].outdated).toBe(false)
+  })
+
+  it('does not collide on path prefixes', () => {
+    const patch = [
+      'diff --git a/foo.ts.bak b/foo.ts.bak',
+      'index 1111111..2222222 100644',
+      '--- a/foo.ts.bak',
+      '+++ b/foo.ts.bak',
+      '@@ -1,1 +1,1 @@',
+      '+backup',
+    ].join('\n')
+    expect(fileContentFromPatch(patch, 'foo.ts')).toBeUndefined()
+  })
+
+  it('accumulates all sections for the same file (staged + unstaged)', () => {
+    const patch = [
+      'diff --git a/dup.ts b/dup.ts',
+      'index 1111111..2222222 100644',
+      '--- a/dup.ts',
+      '+++ b/dup.ts',
+      '@@ -1,1 +1,1 @@',
+      '-oldUnstaged',
+      '+newUnstaged',
+      'diff --git a/dup.ts b/dup.ts',
+      'index 2222222..3333333 100644',
+      '--- a/dup.ts',
+      '+++ b/dup.ts',
+      '@@ -5,1 +5,1 @@',
+      '-oldStaged',
+      '+newStaged',
+    ].join('\n')
+    expect(fileSideContentFromPatch(patch, 'dup.ts', 'additions')).toBe('newUnstaged\nnewStaged')
+    expect(fileSideContentFromPatch(patch, 'dup.ts', 'deletions')).toBe('oldUnstaged\noldStaged')
+  })
+
+  it('does not false-positive indented raw code snapshots or wrong-side comments', () => {
+    const indented = c({ lineContent: '  const a = 1\n  const b = 2' })
+    expect(isCommentOutdated(indented, 'function f() {\n  const a = 1\n  const b = 2\n}')).toBe(false)
+
+    const del = c({ id: 'd', filePath: 'a.ts', side: 'deletions', lineContent: '-removedLine' })
+    const add = c({ id: 'a', filePath: 'a.ts', side: 'additions', lineContent: '+addedLine' })
+    const out = markOutdatedComments(
+      [del, add],
+      new Map([['a.ts', { additions: 'addedLine', deletions: 'removedLine' }]]),
+    )
+    expect(out[0].outdated).toBe(false)
+    expect(out[1].outdated).toBe(false)
   })
 })

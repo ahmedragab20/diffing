@@ -42,16 +42,66 @@ export type LiveEvent =
 
 type Handler = (data: string) => void;
 
+const RECONNECT_DELAYS_MS = [500, 1000, 2000, 4000, 5000] as const;
+
 const handlers = new Map<LiveEvent, Set<Handler>>();
 let source: EventSource | null = null;
+let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+let reconnectAttempt = 0;
+let everOpened = false;
+let needsReconnectEvent = false;
+
+function hasSubscribers(): boolean {
+	return [...handlers.values()].some((set) => set.size > 0);
+}
+
+function clearReconnectTimer() {
+	if (reconnectTimer !== null) {
+		clearTimeout(reconnectTimer);
+		reconnectTimer = null;
+	}
+}
+
+function scheduleReconnect() {
+	if (!hasSubscribers() || reconnectTimer !== null) return;
+	const delay =
+		RECONNECT_DELAYS_MS[
+			Math.min(reconnectAttempt, RECONNECT_DELAYS_MS.length - 1)
+		];
+	reconnectAttempt += 1;
+	reconnectTimer = setTimeout(() => {
+		reconnectTimer = null;
+		if (hasSubscribers()) ensureConnected();
+	}, delay);
+}
 
 function ensureConnected() {
-	if (source || typeof EventSource === "undefined") return;
-	source = new EventSource(liveEventSourceUrl());
-	let opened = false;
-	source.addEventListener("open", () => {
-		if (opened) dispatch("reconnect", "");
-		opened = true;
+	if (source || reconnectTimer !== null || typeof EventSource === "undefined") {
+		return;
+	}
+	const current = new EventSource(liveEventSourceUrl());
+	source = current;
+	let openedThisSource = false;
+	current.addEventListener("open", () => {
+		if (source !== current) return;
+		reconnectAttempt = 0;
+		if (openedThisSource || needsReconnectEvent) {
+			needsReconnectEvent = false;
+			dispatch("reconnect", "");
+		}
+		openedThisSource = true;
+		everOpened = true;
+	});
+	current.addEventListener("error", () => {
+		if (source !== current) return;
+		const closedState =
+			typeof EventSource !== "undefined" ? EventSource.CLOSED : 2;
+		if (current.readyState === closedState) {
+			current.close();
+			source = null;
+			if (everOpened) needsReconnectEvent = true;
+			scheduleReconnect();
+		}
 	});
 	for (const event of handlers.keys()) {
 		attach(event);
@@ -67,15 +117,24 @@ function dispatch(event: LiveEvent, data: string) {
 
 function attach(event: LiveEvent) {
 	// Reconnect is local recovery, never an event supplied by the server.
-	if (event === "reconnect") return;
-	source?.addEventListener(event, (e) => dispatch(event, (e as MessageEvent).data as string));
+	if (event === "reconnect" || !source) return;
+	const current = source;
+	current.addEventListener(event, (e) => {
+		if (source !== current) return;
+		dispatch(event, (e as MessageEvent).data as string);
+	});
 }
 
 function maybeDisconnect() {
-	const empty = [...handlers.values()].every((set) => set.size === 0);
-	if (empty && source) {
-		source.close();
-		source = null;
+	if (!hasSubscribers()) {
+		clearReconnectTimer();
+		reconnectAttempt = 0;
+		everOpened = false;
+		needsReconnectEvent = false;
+		if (source) {
+			source.close();
+			source = null;
+		}
 	}
 }
 

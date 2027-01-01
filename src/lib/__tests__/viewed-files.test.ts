@@ -61,4 +61,20 @@ index 111..333 100644
       await rm(dir, { recursive: true, force: true })
     }
   })
+
+  it('does not lose concurrent updates across separate store instances', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'diffing-viewed-concurrent-'))
+    try {
+      const storeA = new FileViewedStore(dir)
+      const storeB = new FileViewedStore(dir)
+      await storeA.toggle('local', 'a.ts', true, 'fp-a')
+      expect(await storeB.list('local')).toEqual(['a.ts'])
+      await storeB.toggle('local', 'b.ts', true, 'fp-b')
+      expect(await storeA.list('local')).toEqual(['a.ts', 'b.ts'])
+      await storeA.toggle('local', 'c.ts', true, 'fp-c')
+      expect(await storeB.list('local')).toEqual(['a.ts', 'b.ts', 'c.ts'])
+    } finally {
+      await rm(dir, { recursive: true, force: true })
+    }
+  })
 })

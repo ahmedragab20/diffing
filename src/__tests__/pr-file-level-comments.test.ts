@@ -33,6 +33,16 @@ vi.mock('../lib/github.js', async (importOriginal) => {
     ...actual,
     submitReview: githubMocks.submitReview,
     fetchExistingCommentsViaGh: githubMocks.fetchExistingComments,
+    fetchExistingCommentsViaGhDetailed: async (
+      resolved: unknown,
+      existingReviews: unknown,
+    ) => ({
+      comments: await githubMocks.fetchExistingComments(
+        resolved,
+        existingReviews,
+      ),
+      threadStateUnavailable: false,
+    }),
     fetchExistingReviewsViaGh: githubMocks.fetchExistingReviews,
     updatePrReviewComment: githubMocks.updateComment,
     deletePrReviewComment: githubMocks.deleteComment,
@@ -79,6 +89,9 @@ class MockCommentStore implements CommentStore {
   }
   async update() {
     return null
+  }
+  async updateAnchors() {
+    return { updated: 0, skipped: 0 }
   }
   async remove() {
     return false
@@ -770,11 +783,16 @@ describe('fetchExistingCommentsViaGh unit tests', () => {
         typeof import('../lib/github.js')
       >('../lib/github.js')
 
-      // Orphaned reply has no parent — it is skipped. Result is empty.
-      // Using resolves to verify the function did not throw (e.g. from a
-      // truncated / unflushed fake-gh stdout race) — the empty result comes
-      // from the grouping logic, not a catch-block fallback.
-      await expect(fetchExistingCommentsViaGh(resolved, [])).resolves.toEqual([])
+      // Orphaned reply whose root was deleted is promoted to a top-level
+      // thread so surviving feedback is never silently lost.
+      const comments = await fetchExistingCommentsViaGh(resolved, [])
+      expect(comments).toHaveLength(1)
+      expect(comments[0]).toMatchObject({
+        id: orphanReply.id,
+        body: orphanReply.body,
+        path: orphanReply.path,
+        replies: [],
+      })
     } finally {
       process.env.PATH = originalPath
       await rm(binDir, { recursive: true, force: true })

@@ -189,6 +189,29 @@ describe('server-lock', () => {
     expect(readServerLock()).toBeNull()
   })
 
+  it('unlinks its own session record even when a live startup lease blocks server.json cleanup', async () => {
+    const {
+      writeServerLock,
+      readServerLock,
+      removeServerLockIfOwned,
+      acquireServerStartupLease,
+      sessionsPath,
+    } = await loadModule()
+    writeServerLock(makeLock({ ownerId: 'session-a', sessionId: 'session-a' }))
+    const sessionFile = join(sessionsPath(), 'session-a.json')
+    expect(existsSync(sessionFile)).toBe(true)
+
+    const lease = acquireServerStartupLease('/tmp/test-repo', 'other-starter')
+    expect(lease).not.toBeNull()
+    try {
+      expect(removeServerLockIfOwned('/tmp/test-repo', process.pid, 'session-a')).toBe(true)
+      expect(existsSync(sessionFile)).toBe(false)
+      expect(readServerLock()?.ownerId).toBe('session-a')
+    } finally {
+      lease!.release()
+    }
+  })
+
   it('keeps concurrent sessions and elects a fallback when the active one exits', async () => {
     const {
       writeServerLock,

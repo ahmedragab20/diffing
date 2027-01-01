@@ -4,7 +4,8 @@ import type { ServerLock } from './server-lock.js'
 
 /** Map wildcard bind hosts to loopback for local probes. */
 export function loopbackProbeHost(host: string): string {
-  if (host === '0.0.0.0') return '127.0.0.1'
+  if (host === '0.0.0.0' || host === '::') return '127.0.0.1'
+  if (host.startsWith('[') && host.endsWith(']')) return host.slice(1, -1)
   return host
 }
 
@@ -13,7 +14,7 @@ export function loopbackProbeHost(host: string): string {
  * with a numeric `round` field. Used to detect stale locks after PID reuse.
  */
 export function probeLockServerSync(lock: ServerLock): boolean {
-  if (lock.port <= 0) return true
+  if (lock.port <= 0) return (lock.mode ?? 'web') === 'tui'
 
   const host = loopbackProbeHost(lock.host)
   const headers: Record<string, string> = {}

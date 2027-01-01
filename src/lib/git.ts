@@ -84,6 +84,7 @@ export type FileContentScope = {
   revisions?: string[];
   showMode?: boolean;
   showRevspecs?: string[];
+  revision?: string;
 };
 
 export type UntrackedDiffResult = {
@@ -117,61 +118,122 @@ function isNativeTransportFailure(error: unknown): boolean {
   );
 }
 
-function splitRange(rev: string): [string, string] | null {
+type ParsedRange = { left: string; right: string; threeDot: boolean };
+
+function splitRange(rev: string): ParsedRange | null {
   const three = rev.lastIndexOf("...");
   if (three >= 0) {
     const left = rev.slice(0, three);
     const right = rev.slice(three + 3);
-    if (left && right) return [left, right];
+    if (left && right) return { left, right, threeDot: true };
   }
   const two = rev.lastIndexOf("..");
   if (two >= 0) {
     const left = rev.slice(0, two);
     const right = rev.slice(two + 2);
-    if (left && right) return [left, right];
+    if (left && right) return { left, right, threeDot: false };
   }
   return null;
 }
+
+type BlobSpec =
+  | { kind: "worktree" }
+  | { kind: "rev"; spec: string }
+  | { kind: "merge-base"; left: string; right: string; relPath: string };
 
 function blobSpecFor(
   version: "old" | "new",
   relPath: string,
   scope: FileContentScope,
-): string | null {
+): BlobSpec {
+  if (scope.showMode && scope.revision) {
+    return {
+      kind: "rev",
+      spec:
+        version === "new"
+          ? `${scope.revision}:${relPath}`
+          : `${scope.revision}^:${relPath}`,
+    };
+  }
   const revisions = scope.revisions ?? [];
   const showRevs = scope.showRevspecs ?? [];
   if (scope.showMode && showRevs.length > 0) {
     const last = showRevs[showRevs.length - 1];
     const range = splitRange(last);
-    if (range) return `${version === "old" ? range[0] : range[1]}:${relPath}`;
-    return version === "new" ? `${last}:${relPath}` : `${last}^:${relPath}`;
+    if (range) {
+      if (version === "old" && range.threeDot) {
+        return {
+          kind: "merge-base",
+          left: range.left,
+          right: range.right,
+          relPath,
+        };
+      }
+      return {
+        kind: "rev",
+        spec: `${version === "old" ? range.left : range.right}:${relPath}`,
+      };
+    }
+    return {
+      kind: "rev",
+      spec: version === "new" ? `${last}:${relPath}` : `${last}^:${relPath}`,
+    };
   }
   if (revisions.length >= 2) {
     const first = revisions[0];
     const last = revisions[revisions.length - 1];
     const firstRange = splitRange(first);
     const lastRange = splitRange(last);
-    const oldRev = firstRange ? firstRange[0] : first;
-    const newRev = lastRange ? lastRange[1] : last;
-    return `${version === "old" ? oldRev : newRev}:${relPath}`;
+    const oldRev = firstRange ? firstRange.left : first;
+    const newRev = lastRange ? lastRange.right : last;
+    return {
+      kind: "rev",
+      spec: `${version === "old" ? oldRev : newRev}:${relPath}`,
+    };
   }
   if (revisions.length === 1) {
     const range = splitRange(revisions[0]);
-    if (range) return `${version === "old" ? range[0] : range[1]}:${relPath}`;
-    return version === "old" ? `${revisions[0]}:${relPath}` : null;
+    if (range) {
+      if (version === "old" && range.threeDot) {
+        return {
+          kind: "merge-base",
+          left: range.left,
+          right: range.right,
+          relPath,
+        };
+      }
+      return {
+        kind: "rev",
+        spec: `${version === "old" ? range.left : range.right}:${relPath}`,
+      };
+    }
+    return version === "old"
+      ? { kind: "rev", spec: `${revisions[0]}:${relPath}` }
+      : { kind: "worktree" };
   }
   if (scope.staged) {
-    return version === "old" ? `HEAD:${relPath}` : `:${relPath}`;
+    return {
+      kind: "rev",
+      spec: version === "old" ? `HEAD:${relPath}` : `:${relPath}`,
+    };
   }
-  return version === "old" ? `:${relPath}` : null;
+  return version === "old"
+    ? { kind: "rev", spec: `:${relPath}` }
+    : { kind: "worktree" };
+}
+
+export function isValidCommitSha(value: string): boolean {
+  return /^[0-9a-f]{4,64}$/i.test(value);
 }
 
 async function gitShowBlob(spec: string): Promise<Buffer | null> {
+  if (!spec || spec.startsWith("-")) return null;
   try {
     const { stdout } = await execFileAsync(
       "git",
       ["show", "--no-textconv", spec],
       {
+        ...repoGitCwd(),
         encoding: "buffer",
         maxBuffer: 50 * 1024 * 1024,
         timeout: 30_000,
@@ -194,12 +256,15 @@ export async function getFileContent(
   version: "old" | "new",
   scope: FileContentScope = {},
 ): Promise<Buffer | null> {
+  if (scope.revision !== undefined && !isValidCommitSha(scope.revision)) {
+    throw new NativeFsError("invalid-request");
+  }
   const root = getRepoRoot();
   if (typeof filePath !== "string") throw new NativeFsError("invalid-path");
   const relPath = toSafeLiteralRelativePath(filePath, root);
   if (!relPath) throw new NativeFsError("invalid-path");
-  const spec = blobSpecFor(version, relPath, scope);
-  if (spec === null) {
+  const resolved = blobSpecFor(version, relPath, scope);
+  if (resolved.kind === "worktree") {
     try {
       return (await getNativeRepositoryFs(root).read(relPath)).bytes;
     } catch (error) {
@@ -208,26 +273,108 @@ export async function getFileContent(
       throw error;
     }
   }
-  return gitShowBlob(spec);
+  if (resolved.kind === "merge-base") {
+    try {
+      const { stdout } = await execFileAsync(
+        "git",
+        ["merge-base", resolved.left, resolved.right],
+        {
+          cwd: root,
+          encoding: "utf-8",
+          timeout: 30_000,
+          windowsHide: true,
+          env: {
+            ...process.env,
+            GIT_NO_LAZY_FETCH: "1",
+            GIT_TERMINAL_PROMPT: "0",
+          },
+        },
+      );
+      const base = stdout.trim();
+      if (!base) return null;
+      return gitShowBlob(`${base}:${resolved.relPath}`);
+    } catch {
+      return null;
+    }
+  }
+  return gitShowBlob(resolved.spec);
 }
 
 let cachedRepoRoot: string | null = null;
+let cachedGitDir: { root: string; dir: string } | null = null;
 type RepoMetadata = { repoName: string; branch: string; headToken: string };
 let cachedRepoMetadata: RepoMetadata | null = null;
 let tabSizeCache: { key: string; map: Record<string, number> } | null = null;
 
-function gitHeadToken(): string {
+function repoGitCwd(): { cwd?: string } {
   try {
     const root = getRepoRoot();
-    return readFileSync(join(root, ".git", "HEAD"), "utf-8").trim();
+    return root ? { cwd: root } : {};
+  } catch {
+    return {};
+  }
+}
+
+export function getGitDir(): string {
+  let root: string;
+  try {
+    root = getRepoRoot();
+  } catch {
+    return "";
+  }
+  if (!root) return "";
+  if (cachedGitDir && cachedGitDir.root === root) return cachedGitDir.dir;
+  try {
+    const dir = execFileSync("git", ["rev-parse", "--absolute-git-dir"], {
+      cwd: root,
+      encoding: "utf-8",
+      stdio: ["ignore", "pipe", "pipe"],
+    }).trim();
+    if (!dir) return "";
+    cachedGitDir = { root, dir };
+    return dir;
   } catch {
     return "";
   }
 }
 
+function gitHeadToken(): string {
+  const gitDir = getGitDir();
+  if (!gitDir) return "";
+  try {
+    const head = readFileSync(join(gitDir, "HEAD"), "utf-8").trim();
+    if (!head) return "";
+    if (head.startsWith("ref:")) {
+      const ref = head.slice(4).trim();
+      if (
+        ref &&
+        ref.startsWith("refs/") &&
+        !ref.includes("..") &&
+        !ref.includes("\0") &&
+        !ref.includes("\\")
+      ) {
+        try {
+          const refVal = readFileSync(join(gitDir, ref), "utf-8").trim();
+          return `${head}\0${refVal}`;
+        } catch {
+          return head;
+        }
+      }
+    }
+    return head;
+  } catch {
+    return "";
+  }
+}
+
+export function clearTabSizeCache(): void {
+  tabSizeCache = null;
+}
+
 export function _resetRepoRootCache(): void {
   closeNativeRepositoryFs();
   cachedRepoRoot = null;
+  cachedGitDir = null;
   cachedRepoMetadata = null;
   tabSizeCache = null;
 }
@@ -261,7 +408,11 @@ export function getBranchName(): string {
 
 export function getRepoMetadata(): { repoName: string; branch: string } {
   const headToken = gitHeadToken();
-  if (cachedRepoMetadata && cachedRepoMetadata.headToken === headToken) {
+  if (
+    headToken !== "" &&
+    cachedRepoMetadata &&
+    cachedRepoMetadata.headToken === headToken
+  ) {
     return {
       repoName: cachedRepoMetadata.repoName,
       branch: cachedRepoMetadata.branch,
@@ -271,13 +422,16 @@ export function getRepoMetadata(): { repoName: string; branch: string } {
   let branch = "";
   try {
     branch = execFileSync("git", ["rev-parse", "--abbrev-ref", "HEAD"], {
+      ...repoGitCwd(),
       stdio: "pipe",
       encoding: "utf-8",
     }).trim();
   } catch {
     branch = "";
   }
-  cachedRepoMetadata = { repoName, branch, headToken };
+  if (headToken !== "") {
+    cachedRepoMetadata = { repoName, branch, headToken };
+  }
   return { repoName, branch };
 }
 
@@ -285,16 +439,22 @@ export async function getRepoMetadataAsync(): Promise<{
   repoName: string;
   branch: string;
 }> {
+  const repoName = basename(await getRepoRootAsync());
   const headToken = gitHeadToken();
-  if (cachedRepoMetadata && cachedRepoMetadata.headToken === headToken) {
+  if (
+    headToken !== "" &&
+    cachedRepoMetadata &&
+    cachedRepoMetadata.headToken === headToken
+  ) {
     return {
       repoName: cachedRepoMetadata.repoName,
       branch: cachedRepoMetadata.branch,
     };
   }
-  const repoName = basename(await getRepoRootAsync());
   const branch = await getBranchNameAsync();
-  cachedRepoMetadata = { repoName, branch, headToken };
+  if (headToken !== "") {
+    cachedRepoMetadata = { repoName, branch, headToken };
+  }
   return { repoName, branch };
 }
 
@@ -306,29 +466,44 @@ const DIFF_FLAGS = ["--no-ext-diff", "--no-textconv", "--no-color"] as const;
 
 export function getCustomGitDiff(args: string[]): string {
   return execFileSync("git", ["diff", ...DIFF_FLAGS, ...args], {
+    ...repoGitCwd(),
     encoding: "utf-8",
     maxBuffer: 50 * 1024 * 1024,
   });
 }
 
 export function getGitDiff(
-  options: { staged?: boolean; untracked?: boolean } = {},
+  options: {
+    staged?: boolean;
+    unstaged?: boolean;
+    untracked?: boolean;
+    modifierArgs?: string[];
+  } = {},
 ): string {
   const parts: string[] = [];
+  const cwdOpt = repoGitCwd();
+  const modifiers = options.modifierArgs ?? [];
 
-  // unstaged changes (always included as the base)
-  const unstaged = execFileSync("git", ["diff", ...DIFF_FLAGS], {
-    encoding: "utf-8",
-    maxBuffer: 50 * 1024 * 1024,
-  });
-  if (unstaged) parts.push(unstaged);
-
-  // staged changes
-  if (options.staged) {
-    const staged = execFileSync("git", ["diff", ...DIFF_FLAGS, "--staged"], {
+  if (options.unstaged !== false) {
+    const unstaged = execFileSync("git", ["diff", ...DIFF_FLAGS, ...modifiers], {
+      ...cwdOpt,
       encoding: "utf-8",
       maxBuffer: 50 * 1024 * 1024,
     });
+    if (unstaged) parts.push(unstaged);
+  }
+
+  // staged changes
+  if (options.staged) {
+    const staged = execFileSync(
+      "git",
+      ["diff", ...DIFF_FLAGS, "--staged", ...modifiers],
+      {
+        ...cwdOpt,
+        encoding: "utf-8",
+        maxBuffer: 50 * 1024 * 1024,
+      },
+    );
     if (staged) parts.push(staged);
   }
 
@@ -359,6 +534,7 @@ export async function getTabSizeForFilesAsync(
   const files = getNativeRepositoryFs(root);
   const result: Record<string, number> = {};
   const configCache = new Map<string, Buffer | null>();
+  let sawTransientError = false;
 
   const readConfig = async (rel: string): Promise<Buffer | null> => {
     if (configCache.has(rel)) return configCache.get(rel) ?? null;
@@ -367,15 +543,11 @@ export async function getTabSizeForFilesAsync(
       configCache.set(rel, bytes);
       return bytes;
     } catch (error) {
-      if (
-        error instanceof NativeFsError &&
-        (error.code === "not-found" ||
-          error.code === "denied" ||
-          error.code === "not-file")
-      ) {
+      if (error instanceof NativeFsError && error.code === "not-found") {
         configCache.set(rel, null);
         return null;
       }
+      sawTransientError = true;
       configCache.set(rel, null);
       return null;
     }
@@ -411,7 +583,9 @@ export async function getTabSizeForFilesAsync(
       // skip files whose EditorConfig cannot be interpreted
     }
   }
-  tabSizeCache = { key, map: result };
+  if (!sawTransientError) {
+    tabSizeCache = { key, map: result };
+  }
   return result;
 }
 
@@ -420,6 +594,7 @@ export function getUntrackedFilePaths(): string[] {
     "git",
     ["ls-files", "-z", "--others", "--exclude-standard"],
     {
+      ...repoGitCwd(),
       encoding: "utf-8",
       maxBuffer: 50 * 1024 * 1024,
     },
@@ -453,7 +628,7 @@ export async function getBranchNameAsync(): Promise<string> {
     const { stdout } = await execFileAsync(
       "git",
       ["rev-parse", "--abbrev-ref", "HEAD"],
-      { encoding: "utf-8" },
+      { ...repoGitCwd(), encoding: "utf-8" },
     );
     return stdout.trim();
   } catch {
@@ -465,7 +640,7 @@ export async function getUntrackedFilePathsAsync(): Promise<string[]> {
   const { stdout } = await execFileAsync(
     "git",
     ["ls-files", "-z", "--others", "--exclude-standard"],
-    { encoding: "utf-8", maxBuffer: 50 * 1024 * 1024 },
+    { ...repoGitCwd(), encoding: "utf-8", maxBuffer: 50 * 1024 * 1024 },
   );
   return parseGitZPaths(stdout);
 }
@@ -515,21 +690,34 @@ export async function getCustomGitDiffAsync(args: string[]): Promise<string> {
   const { stdout } = await execFileAsync(
     "git",
     ["diff", ...DIFF_FLAGS, ...args],
-    { encoding: "utf-8", maxBuffer: 50 * 1024 * 1024 },
+    { ...repoGitCwd(), encoding: "utf-8", maxBuffer: 50 * 1024 * 1024 },
   );
   return stdout;
 }
 
 export async function getGitDiffAsync(
-  options: { staged?: boolean; untracked?: boolean } = {},
+  options: {
+    staged?: boolean;
+    unstaged?: boolean;
+    untracked?: boolean;
+    modifierArgs?: string[];
+  } = {},
 ): Promise<GitDiffResult> {
-  const unstagedPromise = execFileAsync("git", ["diff", ...DIFF_FLAGS], {
-    encoding: "utf-8",
-    maxBuffer: 50 * 1024 * 1024,
-  }).then(({ stdout }) => stdout);
+  const cwdOpt = repoGitCwd();
+  const modifiers = options.modifierArgs ?? [];
+  const includeUnstaged = options.unstaged !== false;
+
+  const unstagedPromise = includeUnstaged
+    ? execFileAsync("git", ["diff", ...DIFF_FLAGS, ...modifiers], {
+        ...cwdOpt,
+        encoding: "utf-8",
+        maxBuffer: 50 * 1024 * 1024,
+      }).then(({ stdout }) => stdout)
+    : Promise.resolve("");
 
   const stagedPromise = options.staged
-    ? execFileAsync("git", ["diff", ...DIFF_FLAGS, "--staged"], {
+    ? execFileAsync("git", ["diff", ...DIFF_FLAGS, "--staged", ...modifiers], {
+        ...cwdOpt,
         encoding: "utf-8",
         maxBuffer: 50 * 1024 * 1024,
       }).then(({ stdout }) => stdout)
@@ -558,7 +746,7 @@ export async function getGitDiffAsync(
     patch: parts.join("\n"),
     omittedUntracked: untracked.omitted,
     layers: [
-      { kind: "working", patch: unstaged },
+      ...(includeUnstaged ? [{ kind: "working" as const, patch: unstaged }] : []),
       ...(options.staged ? [{ kind: "staged" as const, patch: staged }] : []),
       ...(options.untracked ? [{ kind: "untracked" as const, patch: untracked.patch }] : []),
     ],
@@ -573,14 +761,16 @@ export async function getGitDiffAsync(
  */
 export function listRepoFiles(): string[] {
   try {
+    const cwdOpt = repoGitCwd();
     const tracked = execFileSync("git", ["ls-files", "-z"], {
+      ...cwdOpt,
       encoding: "utf-8",
       maxBuffer: 100 * 1024 * 1024,
     });
     const untracked = execFileSync(
       "git",
       ["ls-files", "-z", "--others", "--exclude-standard"],
-      { encoding: "utf-8", maxBuffer: 100 * 1024 * 1024 },
+      { ...cwdOpt, encoding: "utf-8", maxBuffer: 100 * 1024 * 1024 },
     );
     const set = new Set<string>();
     for (const list of [tracked, untracked]) {
@@ -603,13 +793,9 @@ export interface MergeStatus {
  * decide when to render the @pierre/diffs UnresolvedFile component.
  */
 export function getMergeStatus(): MergeStatus {
-  let root: string;
-  try {
-    root = getRepoRoot();
-  } catch {
-    return { inMerge: false, conflicts: [] };
-  }
-  const mergeHead = join(root, ".git", "MERGE_HEAD");
+  const gitDir = getGitDir();
+  if (!gitDir) return { inMerge: false, conflicts: [] };
+  const mergeHead = join(gitDir, "MERGE_HEAD");
   let inMerge = false;
   try {
     readFileSync(mergeHead);
@@ -623,7 +809,7 @@ export function getMergeStatus(): MergeStatus {
     const out = execFileSync(
       "git",
       ["diff", "--name-only", "--diff-filter=U"],
-      { encoding: "utf-8", maxBuffer: 50 * 1024 * 1024 },
+      { ...repoGitCwd(), encoding: "utf-8", maxBuffer: 50 * 1024 * 1024 },
     ).trim();
     conflicts = out ? out.split("\n") : [];
   } catch {
@@ -633,7 +819,10 @@ export function getMergeStatus(): MergeStatus {
 }
 
 export function gitAddFile(filePath: string): void {
-  execFileSync("git", ["add", "--", filePath], { stdio: "pipe" });
+  execFileSync("git", ["add", "--", filePath], {
+    ...repoGitCwd(),
+    stdio: "pipe",
+  });
 }
 
 /**
@@ -642,20 +831,27 @@ export function gitAddFile(filePath: string): void {
  * the exact patch text we need to `git apply --reverse`.
  */
 export async function getFilePatch(filePath: string): Promise<string> {
+  const cwdOpt = repoGitCwd();
   try {
     const unstaged = execFileSync(
       "git",
       ["diff", ...DIFF_FLAGS, "--", filePath],
-      { encoding: "utf-8", maxBuffer: 50 * 1024 * 1024 },
+      { ...cwdOpt, encoding: "utf-8", maxBuffer: 50 * 1024 * 1024 },
     );
     if (unstaged) return unstaged;
   } catch {
-    // fall through to untracked synthesis
+    // fall through to untracked synthesis check
   }
   try {
     const root = getRepoRoot();
     const rel = toSafeLiteralRelativePath(filePath, root);
     if (!rel) return "";
+    const untrackedCheck = execFileSync(
+      "git",
+      ["ls-files", "-z", "--others", "--exclude-standard", "--", rel],
+      { ...cwdOpt, encoding: "utf-8", maxBuffer: 50 * 1024 * 1024 },
+    );
+    if (!parseGitZPaths(untrackedCheck).includes(rel)) return "";
     const { bytes } = await getNativeRepositoryFs(root).read(rel);
     return synthesizeUntrackedPatch(rel, bytes);
   } catch {
@@ -703,17 +899,26 @@ export async function revertHunk(
   filePath: string,
   hunkIndex: number,
 ): Promise<void> {
-  const patch = await getFilePatch(filePath);
+  const root = getRepoRoot();
+  const rel = toSafeLiteralRelativePath(filePath, root);
+  if (!rel) {
+    throw new Error("Forbidden file path");
+  }
+  const patch = await getFilePatch(rel);
   if (!patch) {
     throw new Error("No diff available for this file");
   }
-  const header = extractPatchHeader(patch);
+  const header = extractPatchHeader(patch)
+    .split("\n")
+    .filter((line) => !line.startsWith("diffing-content-sha256 "))
+    .join("\n");
   const hunk = extractHunk(patch, hunkIndex);
   if (!hunk) {
     throw new Error(`Hunk ${hunkIndex} not found`);
   }
   const minimal = `${header}\n${hunk}\n`;
   execFileSync("git", ["apply", "--reverse", "-"], {
+    ...repoGitCwd(),
     input: minimal,
     stdio: ["pipe", "pipe", "pipe"],
   });
@@ -771,56 +976,75 @@ export function getHunkHistory(
         "git",
         [
           "blame",
-          "--date=format:%Y-%m-%d",
+          "--porcelain",
           "-L",
           `${deletionStart},+${deletionCount}`,
           revision,
           "--",
           filePath,
         ],
-        { encoding: "utf-8", maxBuffer: 10 * 1024 * 1024 },
+        { cwd: root, encoding: "utf-8", maxBuffer: 10 * 1024 * 1024 },
       );
 
-      const lines = blameOut.split("\n");
-      const commitHashes = new Set<string>();
+      const metaByCommit = new Map<
+        string,
+        { author: string; authorTime: number | null; authorTz: string; summary: string }
+      >();
+      let currentCommit = "";
+      let currentLine = 0;
 
-      for (const line of lines) {
-        if (!line.trim()) continue;
-        const match = line.match(
-          /^(\^?[0-9a-fA-F]+) \((.*?) (\d{4}-\d{2}-\d{2}) (\d+)\)(?: (.*))?$/,
-        );
-        if (match) {
-          const [_, commit, author, date, lineNum, content] = match;
-          const cleanCommit = commit.startsWith("^") ? commit.slice(1) : commit;
+      for (const line of blameOut.split("\n")) {
+        if (line.startsWith("\t")) {
+          if (!currentCommit) continue;
+          const meta = metaByCommit.get(currentCommit) ?? {
+            author: "",
+            authorTime: null,
+            authorTz: "+0000",
+            summary: "",
+          };
           blame.push({
-            commit: cleanCommit,
-            author: author.trim(),
-            date,
-            line: parseInt(lineNum, 10),
-            content: content || "",
-            summary: "", // filled below
+            commit: currentCommit,
+            author: meta.author,
+            date:
+              meta.authorTime !== null
+                ? unixToIso(meta.authorTime, meta.authorTz).slice(0, 10)
+                : "",
+            line: currentLine,
+            content: line.slice(1),
+            summary: meta.summary || "Unknown commit",
           });
-          commitHashes.add(cleanCommit);
+          currentCommit = "";
+          continue;
         }
-      }
-
-      // Fetch commit summaries
-      const commitSummaries: Record<string, string> = {};
-      for (const hash of commitHashes) {
-        try {
-          const summary = execFileSync(
-            "git",
-            ["show", "-s", "--format=%s", hash],
-            { encoding: "utf-8" },
-          ).trim();
-          commitSummaries[hash] = summary;
-        } catch {
-          commitSummaries[hash] = "Unknown commit";
+        const headerMatch = line.match(
+          /^([0-9a-f]{40,64}) (\d+) (\d+)(?: \d+)?$/,
+        );
+        if (headerMatch) {
+          currentCommit = headerMatch[1];
+          currentLine = parseInt(headerMatch[3], 10);
+          if (!metaByCommit.has(currentCommit)) {
+            metaByCommit.set(currentCommit, {
+              author: "",
+              authorTime: null,
+              authorTz: "+0000",
+              summary: "",
+            });
+          }
+          continue;
         }
-      }
-
-      for (const entry of blame) {
-        entry.summary = commitSummaries[entry.commit] || "Unknown commit";
+        if (!currentCommit) continue;
+        const meta = metaByCommit.get(currentCommit);
+        if (!meta) continue;
+        if (line.startsWith("author ")) {
+          meta.author = line.slice("author ".length).trim();
+        } else if (line.startsWith("author-time ")) {
+          const parsedTime = Number(line.slice("author-time ".length).trim());
+          meta.authorTime = Number.isFinite(parsedTime) ? parsedTime : null;
+        } else if (line.startsWith("author-tz ")) {
+          meta.authorTz = line.slice("author-tz ".length).trim() || "+0000";
+        } else if (line.startsWith("summary ")) {
+          meta.summary = line.slice("summary ".length).trim();
+        }
       }
     } catch (err: any) {
       console.warn("Failed to get git blame for hunk history:", err.message);
@@ -836,22 +1060,23 @@ export function getHunkHistory(
         "-n",
         "5",
         "--date=format:%Y-%m-%d",
-        "--format=%h|%an|%ad|%s",
+        "--format=%h%x00%an%x00%ad%x00%s",
+        revision,
         "--",
         filePath,
       ],
-      { encoding: "utf-8" },
+      { cwd: root, encoding: "utf-8", maxBuffer: 10 * 1024 * 1024 },
     );
 
     for (const line of logOut.split("\n")) {
-      if (!line.trim()) continue;
-      const [hash, author, date, summary] = line.split("|");
-      if (hash && author && date && summary) {
+      if (!line) continue;
+      const [hash, author, date, ...summaryParts] = line.split("\0");
+      if (hash && date) {
         recentCommits.push({
           hash,
-          author: author.trim(),
+          author: (author ?? "").trim(),
           date,
-          summary: summary.trim(),
+          summary: summaryParts.join("\0").trim(),
         });
       }
     }
@@ -923,7 +1148,7 @@ export function parseGitShowRaw(raw: string): CommitInfo[] {
   // Find the start indices of each commit record.
   const starts: number[] = [];
   for (let i = 0; i < lines.length; i++) {
-    if (/^commit [0-9a-f]{40}\b/.test(lines[i])) starts.push(i);
+    if (/^commit [0-9a-f]{40,64}\b/.test(lines[i])) starts.push(i);
   }
   if (starts.length === 0) return [];
 
@@ -939,7 +1164,7 @@ export function parseGitShowRaw(raw: string): CommitInfo[] {
 
 function parseSingleCommitRaw(lines: string[]): CommitInfo | null {
   const first = lines[0] ?? "";
-  const shaMatch = first.match(/^commit ([0-9a-f]{40})/);
+  const shaMatch = first.match(/^commit ([0-9a-f]{40,64})\b/);
   if (!shaMatch) return null;
   const sha = shaMatch[1];
 
@@ -1143,7 +1368,7 @@ export async function getShowDiff(
         ...revspecs,
         ...(pathspecs.length ? ["--", ...pathspecs] : []),
       ],
-      { encoding: "utf-8", maxBuffer: 50 * 1024 * 1024 },
+      { ...repoGitCwd(), encoding: "utf-8", maxBuffer: 50 * 1024 * 1024 },
     );
     shaList = stdout.split("\n").filter(Boolean);
   }
@@ -1158,7 +1383,8 @@ export async function getShowDiff(
 
   // 3. Fetch metadata + per-commit diff in one shot. `--no-walk` ensures only
   // these exact commits are shown (no ancestor traversal); `--reverse` keeps
-  // the same oldest-first ordering as step 1.
+  // the same oldest-first ordering as step 1; `-m --first-parent` expands
+  // merge commits against their first parent instead of emitting blank patches.
   let raw: string;
   {
     const { stdout } = await execFileAsync(
@@ -1167,13 +1393,15 @@ export async function getShowDiff(
         "log",
         "--no-walk",
         "--reverse",
+        "-m",
+        "--first-parent",
         "-p",
         "--pretty=raw",
         ...DIFF_FLAGS,
         ...trimmed,
         ...(pathspecs.length ? ["--", ...pathspecs] : []),
       ],
-      { encoding: "utf-8", maxBuffer: 200 * 1024 * 1024 },
+      { ...repoGitCwd(), encoding: "utf-8", maxBuffer: 200 * 1024 * 1024 },
     );
     raw = stdout;
   }

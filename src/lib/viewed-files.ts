@@ -4,7 +4,7 @@
  * file at the moment it was marked viewed so a new head unviews only files
  * whose patch actually changed.
  */
-import { readFileSync } from "node:fs";
+import { readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { getProjectStorageDir } from "./git.js";
 import { writeJsonAtomically } from "./json-atomic.js";
@@ -88,33 +88,60 @@ export function fingerprintsForPatch(patch: string): Record<string, string> {
 export class FileViewedStore implements ViewedFileStore {
   private filePath: string;
   private cache: Record<string, ViewedBucket> | null = null;
+  private cachedStamp: { ino: number; mtimeMs: number; ctimeMs: number; size: number } | null = null;
 
   constructor(storageDir?: string) {
     this.filePath = join(storageDir ?? getProjectStorageDir(), "viewed.json");
   }
 
-  private load(): Record<string, ViewedBucket> {
-    if (this.cache) return this.cache;
+  private load(force = false): Record<string, ViewedBucket> {
+    let stamp: { ino: number; mtimeMs: number; ctimeMs: number; size: number } | null = null;
+    try {
+      const st = statSync(this.filePath);
+      stamp = { ino: st.ino, mtimeMs: st.mtimeMs, ctimeMs: st.ctimeMs, size: st.size };
+    } catch {
+      this.cache = {};
+      this.cachedStamp = null;
+      return this.cache;
+    }
+    if (
+      !force &&
+      this.cache &&
+      this.cachedStamp &&
+      this.cachedStamp.ino === stamp.ino &&
+      this.cachedStamp.mtimeMs === stamp.mtimeMs &&
+      this.cachedStamp.ctimeMs === stamp.ctimeMs &&
+      this.cachedStamp.size === stamp.size
+    ) {
+      return this.cache;
+    }
     try {
       const parsed = JSON.parse(readFileSync(this.filePath, "utf-8")) as unknown;
       if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
         this.cache = parsed as Record<string, ViewedBucket>;
+        this.cachedStamp = stamp;
         return this.cache;
       }
     } catch {
       // missing or unreadable — start empty
     }
     this.cache = {};
+    this.cachedStamp = null;
     return this.cache;
   }
 
   private save(data: Record<string, ViewedBucket>): void {
-    this.cache = data;
     writeJsonAtomically(this.filePath, data);
+    this.cache = data;
+    try {
+      const st = statSync(this.filePath);
+      this.cachedStamp = { ino: st.ino, mtimeMs: st.mtimeMs, ctimeMs: st.ctimeMs, size: st.size };
+    } catch {
+      this.cachedStamp = null;
+    }
   }
 
-  private bucket(key: string): ViewedBucket {
-    const data = this.load();
+  private bucket(data: Record<string, ViewedBucket>, key: string): ViewedBucket {
     const current = data[key];
     if (current && current.files && typeof current.files === "object") {
       return current;
@@ -126,7 +153,7 @@ export class FileViewedStore implements ViewedFileStore {
     key: string,
     fingerprints?: Record<string, string> | null,
   ): Promise<string[]> {
-    return visibleViewedPaths(this.bucket(key).files, fingerprints);
+    return visibleViewedPaths(this.bucket(this.load(), key).files, fingerprints);
   }
 
   async toggle(
@@ -137,8 +164,8 @@ export class FileViewedStore implements ViewedFileStore {
     headSha?: string,
     fingerprints?: Record<string, string> | null,
   ): Promise<string[]> {
-    const data = this.load();
-    const bucket = this.bucket(key);
+    const data = this.load(true);
+    const bucket = this.bucket(data, key);
     const files = { ...bucket.files };
     if (viewed) {
       files[filePath] = fingerprint ?? files[filePath] ?? "*";
@@ -159,8 +186,8 @@ export class FileViewedStore implements ViewedFileStore {
     headSha: string,
     fingerprints: Record<string, string>,
   ): Promise<string[]> {
-    const data = this.load();
-    const bucket = this.bucket(key);
+    const data = this.load(true);
+    const bucket = this.bucket(data, key);
     const files =
       bucket.headSha && bucket.headSha !== headSha
         ? unviewChangedFiles(bucket.files, bucket.fingerprints, fingerprints)

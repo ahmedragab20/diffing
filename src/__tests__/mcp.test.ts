@@ -345,8 +345,20 @@ describe('diffing MCP', () => {
         status: 'created',
         comment: { id: 'comment-1', filePath: 'a.ts' },
       })
+      const fileLevel = await session.client.callTool({
+        name: 'create_comment',
+        arguments: {
+          filePath: 'a.ts',
+          side: 'additions',
+          lineNumber: 0,
+          lineContent: '',
+          body: 'File-level note.',
+        },
+      })
+      expect(fileLevel.isError).not.toBe(true)
       expect(requests).toEqual([
         expect.objectContaining({ body: 'Please cover this branch.' }),
+        expect.objectContaining({ lineNumber: 0, body: 'File-level note.' }),
       ])
     } finally {
       await session.close()
@@ -1025,6 +1037,13 @@ describe('diffing MCP', () => {
       })
       expect(foreign.isError).toBe(true)
       expect(JSON.stringify(foreign.content)).toContain(
+        'different diffing MCP connection',
+      )
+      const foreignStatus = await session.client.callTool({
+        name: 'review_session_status',
+        arguments: {},
+      })
+      expect(String((foreignStatus.structuredContent as { nextAction?: string }).nextAction)).toContain(
         'different diffing MCP connection',
       )
 
@@ -1967,6 +1986,53 @@ describe('diffing MCP', () => {
         expect(bad.isError, JSON.stringify(bad.content)).toBe(true)
       }
       expect(calls).toHaveLength(1)
+    } finally {
+      await session.close()
+    }
+  })
+
+  it('picks a compatible session from listLocks over an incompatible active lock', async () => {
+    const foreignLock: ServerLock = {
+      port: 43150,
+      host: '127.0.0.1',
+      pid: process.pid + 100,
+      repoRoot,
+      startedAt: 20,
+      version: MCP_VERSION,
+      mode: 'web',
+      owner: 'mcp',
+      ownerId: 'foreign-owner',
+    }
+    const compatibleUserLock: ServerLock = {
+      port: 43151,
+      host: '127.0.0.1',
+      pid: process.pid,
+      repoRoot,
+      startedAt: 10,
+      version: MCP_VERSION,
+      mode: 'web',
+    }
+    const startServerFn = vi.fn(async (_opts: { diffOpts?: DiffOptions }) => ({ port: 1, prMode: false }))
+    const session = await connect({
+      repoRoot,
+      startServerFn,
+      readLock: () => foreignLock,
+      listLocks: () => [foreignLock, compatibleUserLock],
+      lockIsAlive: () => true,
+      acquireStartupLease: testLease,
+    })
+    try {
+      const result = await session.client.callTool({
+        name: 'start_review_session',
+        arguments: {},
+      })
+      expect(result.isError, JSON.stringify(result.content)).not.toBe(true)
+      expect(result.structuredContent).toMatchObject({
+        status: 'reused',
+        managedBy: 'user',
+        url: 'http://127.0.0.1:43151',
+      })
+      expect(startServerFn).not.toHaveBeenCalled()
     } finally {
       await session.close()
     }

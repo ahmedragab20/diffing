@@ -86,12 +86,12 @@ export function useDiff(options: DiffOptions, enabled = true) {
         if (cancelled) return
         hasData.current = true
         setData(json)
+        setLoading(false)
+        setRefreshing(false)
       })
       .catch((err) => {
-        if (!cancelled) setError(err.message)
-      })
-      .finally(() => {
         if (cancelled) return
+        setError(err.message)
         setLoading(false)
         setRefreshing(false)
       })

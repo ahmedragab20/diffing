@@ -3,8 +3,14 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 vi.mock('../session-auth.js', () => ({ liveEventSourceUrl: () => '/api/live' }))
 
 class FakeEventSource extends EventTarget {
+  static CLOSED = 2
+  static CONNECTING = 0
+  static OPEN = 1
   static instances: FakeEventSource[] = []
-  close = vi.fn()
+  readyState = FakeEventSource.CONNECTING
+  close = vi.fn(() => {
+    this.readyState = FakeEventSource.CLOSED
+  })
 
   constructor(public url: string) {
     super()
@@ -12,7 +18,13 @@ class FakeEventSource extends EventTarget {
   }
 
   open() {
+    this.readyState = FakeEventSource.OPEN
     this.dispatchEvent(new Event('open'))
+  }
+
+  failClosed() {
+    this.readyState = FakeEventSource.CLOSED
+    this.dispatchEvent(new Event('error'))
   }
 
   emit(event: string, data: string) {
@@ -76,5 +88,51 @@ describe('shared live channel reconnect', () => {
     expect(reconnect).not.toHaveBeenCalled()
     fresh.emit('change', 'fresh change')
     expect(change).toHaveBeenCalledExactlyOnceWith('fresh change')
+  })
+
+  it('reconnects with bounded exponential backoff after CLOSED error and cancels on last unsubscribe', async () => {
+    vi.useFakeTimers()
+    try {
+      const { subscribeLive } = await import('../live')
+      const reconnect = vi.fn()
+      const off = subscribeLive('reconnect', reconnect)
+      subscriptions.push(off)
+
+      const first = FakeEventSource.instances[0]
+      first.open()
+      expect(reconnect).not.toHaveBeenCalled()
+
+      // First CLOSED error schedules 500ms retry
+      first.failClosed()
+      expect(first.close).toHaveBeenCalledOnce()
+      vi.advanceTimersByTime(499)
+      expect(FakeEventSource.instances).toHaveLength(1)
+      vi.advanceTimersByTime(1)
+      expect(FakeEventSource.instances).toHaveLength(2)
+
+      // Next CLOSED errors back off: 1000 -> 2000 -> 4000 -> 5000 (capped)
+      for (const expectedDelay of [1000, 2000, 4000, 5000, 5000]) {
+        const current = FakeEventSource.instances[FakeEventSource.instances.length - 1]
+        const before = FakeEventSource.instances.length
+        current.failClosed()
+        vi.advanceTimersByTime(expectedDelay - 1)
+        expect(FakeEventSource.instances).toHaveLength(before)
+        vi.advanceTimersByTime(1)
+        expect(FakeEventSource.instances).toHaveLength(before + 1)
+      }
+
+      const recovered = FakeEventSource.instances[FakeEventSource.instances.length - 1]
+      recovered.open()
+      expect(reconnect).toHaveBeenCalledOnce()
+
+      // Disconnect clears pending reconnect timer
+      const countBefore = FakeEventSource.instances.length
+      recovered.failClosed()
+      off()
+      vi.advanceTimersByTime(10_000)
+      expect(FakeEventSource.instances).toHaveLength(countBefore)
+    } finally {
+      vi.useRealTimers()
+    }
   })
 })

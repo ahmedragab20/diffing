@@ -1,4 +1,4 @@
-import { useEffect } from "react";
+import { useEffect, useRef } from "react";
 import type { Scope } from "../lib/searchTypes";
 import { fireFeedback, playSound } from "./useHaptics";
 import { isTypingInFocus, isEditableKeyEvent } from "../utils";
@@ -52,6 +52,9 @@ interface DiffReviewKeymapActions {
 
 /** Shared keyboard model for local and GitHub diff review surfaces. */
 export function useDiffReviewKeymaps(actions: DiffReviewKeymapActions) {
+  const actionsRef = useRef(actions);
+  actionsRef.current = actions;
+
   useEffect(() => {
     let keyBuffer = "";
     let bufferTimeout: ReturnType<typeof setTimeout>;
@@ -63,11 +66,14 @@ export function useDiffReviewKeymaps(actions: DiffReviewKeymapActions) {
     };
 
     const onKeyDown = (event: KeyboardEvent) => {
+      const actions = actionsRef.current;
       if (
         event.defaultPrevented ||
         event.isComposing ||
         event.keyCode === 229 ||
-        document.querySelector('[role="dialog"], [role="alertdialog"]')
+        document.querySelector(
+          '[role="dialog"], [role="alertdialog"], .ui-popover[data-open]',
+        )
       ) {
         resetBuffer();
         return;
@@ -315,5 +321,5 @@ export function useDiffReviewKeymaps(actions: DiffReviewKeymapActions) {
       window.removeEventListener("keydown", onKeyDown);
       clearTimeout(bufferTimeout);
     };
-  }, [actions]);
+  }, []);
 }

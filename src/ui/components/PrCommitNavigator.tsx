@@ -88,9 +88,11 @@ export function PrCommitNavigator({
           <button
             type="button"
             className="btn btn-sm"
+            disabled={review.listFetching}
+            aria-busy={review.listFetching || undefined}
             onClick={() => void review.retryList()}
           >
-            Retry commits
+            {review.listFetching ? "Retrying…" : "Retry commits"}
           </button>
         </div>
       )}

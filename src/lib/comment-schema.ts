@@ -10,7 +10,7 @@ export const persistedReviewCommentSchema = z.object({
     id: z.string().min(1), body: z.string(), createdAt: z.number().finite(),
     role: z.enum(["user", "agent"]).optional(), model: z.string().optional(),
     createdAtPlanVersion: z.number().int().positive().optional(),
-  }).passthrough()),
+  }).passthrough()).default([]),
   severity: z.enum(["blocking", "nit", "question", "praise", "none"]).optional(),
   outdated: z.boolean().optional(), sourceAnchor: sourceAnchorSchema.optional(),
 }).passthrough();

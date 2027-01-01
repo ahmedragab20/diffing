@@ -5,7 +5,7 @@ import { z } from "zod";
 import { findReviewStoreTuiBinary, nativeFileEnvironment } from "./find-tui-binary.js";
 import { canonicalReviewJson, ReviewStoreError, REVIEW_STORE_LIMITS, reviewEventSchema, reviewTransactionSchema, type ReviewStore, type ReviewTransaction, type ReviewWrite } from "./review-store.js";
 
-const FRAME_BYTES = 512 * 1024;
+const FRAME_BYTES = REVIEW_STORE_LIMITS.replayBytes + 64 * 1024;
 const hash = (value: string) => createHash("sha256").update(value).digest("hex");
 const errorSchema = z.object({ code: z.enum(["invalid_request", "version_conflict", "idempotency_conflict", "corrupt_store", "unsupported_version", "store_limit", "outcome_unknown", "owner_busy", "io_error", "migration_required"]) }).strict();
 const pageSchema = z.object({ records: z.array(reviewTransactionSchema).max(1000), latest: z.number().int().nonnegative().max(REVIEW_STORE_LIMITS.records), next: z.number().int().positive().nullable() }).strict();

@@ -8,7 +8,7 @@ import { toSafeLiteralRelativePath } from "./path.js";
 const execFileAsync = promisify(execFile);
 const BINARY_PROBE_TIMEOUT_MS = 1_500;
 
-function bundledBinary(callerUrl: string, ext: string): string {
+function tuiBinaryTargetForCurrentRuntime(): string {
   const report = (process.platform === "linux" ? process.report?.getReport() : undefined) as
     | { header?: { glibcVersionRuntime?: string } }
     | undefined;
@@ -20,13 +20,7 @@ function bundledBinary(callerUrl: string, ext: string): string {
       : process.platform === "win32"
         ? "msvc"
         : null;
-  const target = tuiBinaryTarget(process.platform, process.arch, runtime);
-  return resolve(
-    dirname(fileURLToPath(callerUrl)),
-    "native",
-    target,
-    `diffing-tui${ext}`,
-  );
+  return tuiBinaryTarget(process.platform, process.arch, runtime);
 }
 
 export function tuiBinaryTarget(
@@ -40,16 +34,29 @@ export function tuiBinaryTarget(
 function localTuiCandidates(callerUrl: string): string[] {
   const ext = process.platform === "win32" ? ".exe" : "";
   const here = dirname(fileURLToPath(callerUrl));
-  const bundled = bundledBinary(callerUrl, ext);
-  return [
+  const target = tuiBinaryTargetForCurrentRuntime();
+  const bundled = resolve(here, "native", target, `diffing-tui${ext}`);
+  const candidates = [
     resolve(here, `diffing-tui${ext}`),
     resolve(here, "..", "target", "release", `diffing-tui${ext}`),
     resolve(here, "..", "..", "target", "release", `diffing-tui${ext}`),
     resolve(here, "..", "target", "debug", `diffing-tui${ext}`),
     resolve(here, "..", "..", "target", "debug", `diffing-tui${ext}`),
     bundled,
-    resolve(here, "..", "bin", `diffing-tui${ext}`),
   ];
+  if (
+    basename(here) === "src" ||
+    (basename(here) === "lib" && basename(dirname(here)) === "src")
+  ) {
+    const root = fileAccessPackageRoot(callerUrl);
+    if (root) {
+      candidates.push(
+        resolve(root, "dist", "native", target, `diffing-tui${ext}`),
+      );
+    }
+  }
+  candidates.push(resolve(here, "..", "bin", `diffing-tui${ext}`));
+  return candidates;
 }
 
 function pathLookupCandidates(): string[] {

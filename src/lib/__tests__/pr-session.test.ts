@@ -3,6 +3,7 @@ import { describe, it, expect, beforeEach } from "vitest";
 import {
     FilePrSessionStore,
     InMemoryPrSessionStore,
+    prSessionIdentity,
     type PrSession,
 } from "../pr-session.js";
 import { mkdtempSync, rmSync } from "node:fs";
@@ -201,5 +202,48 @@ describe("FilePrSessionStore", () => {
         const bodies =
             (await store.get())?.comments.map((comment) => comment.body) ?? [];
         expect(bodies.sort()).toEqual(["a", "b"]);
+    });
+
+    it("normalizes host, owner, and repo casing in prSessionIdentity and disk lookups", async () => {
+        expect(
+            prSessionIdentity({
+                host: "GitHub.COM",
+                owner: "MyOrg",
+                repo: "MyRepo",
+                pullNumber: 7,
+            }),
+        ).toBe(
+            prSessionIdentity({
+                owner: "myorg",
+                repo: "myrepo",
+                pullNumber: 7,
+            }),
+        );
+        const store = new FilePrSessionStore(dir);
+        await store.set({
+            ...baseSession,
+            host: "GHE.Example.Com",
+            owner: "MyOrg",
+            repo: "MyRepo",
+            pullNumber: 7,
+        });
+        const found = await store.getFor({
+            host: "ghe.example.com",
+            owner: "myorg",
+            repo: "myrepo",
+            pullNumber: 7,
+        });
+        expect(found?.pullNumber).toBe(7);
+        rmSync(dir, { recursive: true, force: true });
+    });
+
+    it("does not leave temporary files behind when atomic writes run", async () => {
+        const { readdirSync } = await import("node:fs");
+        const store = new FilePrSessionStore(dir);
+        await store.set(baseSession);
+        const files = readdirSync(dir);
+        expect(files.some((name) => name.endsWith(".tmp"))).toBe(false);
+        expect(files).toContain("pr-session.json");
+        rmSync(dir, { recursive: true, force: true });
     });
 });

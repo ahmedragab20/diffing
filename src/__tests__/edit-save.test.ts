@@ -96,6 +96,8 @@ vi.mock("../lib/git.js", () => ({
   revertHunk: mockRevertHunk,
   getHunkHistory: mockGetHunkHistory,
   isImageFile: mockIsImageFile,
+  clearTabSizeCache: vi.fn(),
+  getGitDir: vi.fn(() => ""),
 }));
 
 vi.mock("../lib/settings.js", () => ({
@@ -109,6 +111,20 @@ vi.mock("../lib/settings.js", () => ({
 
 class MockCommentStore implements CommentStore {
   update = vi.fn(async (_id: string, fields: any) => ({ id: _id, ...fields }));
+  async updateAnchors(updates: Array<{ id: string; side?: string; lineNumber: number; startLineNumber?: number }>) {
+    let updated = 0;
+    let skipped = 0;
+    for (const anchor of updates) {
+      const res = await this.update(anchor.id, {
+        side: anchor.side ?? "additions",
+        lineNumber: anchor.lineNumber,
+        startLineNumber: anchor.startLineNumber,
+      });
+      if (res) updated++;
+      else skipped++;
+    }
+    return { updated, skipped };
+  }
   async getAll() {
     return [];
   }

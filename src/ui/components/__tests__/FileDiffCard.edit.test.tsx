@@ -338,4 +338,35 @@ describe("FileDiffCard in-place edit surface", () => {
     expect(onEditDiscard).toHaveBeenCalledTimes(1);
     expect(onEditDiscard).toHaveBeenCalledWith(FILE_PATH);
   });
+
+  it("does not render edit controls or edit-mode MultiFileDiff when canEdit=false", async () => {
+    renderCard({
+      canEdit: false,
+      editSession: session({ dirty: true }),
+    });
+    expect(screen.queryByLabelText(SAVE_LABEL)).not.toBeInTheDocument();
+    expect(screen.queryByLabelText("Exit edit mode")).not.toBeInTheDocument();
+    expect(screen.queryByTestId("multifile-diff")).not.toBeInTheDocument();
+  });
+
+  it("allows retrying edit entry after an error and dismissing the error banner", async () => {
+    const onRequestEdit = vi.fn()
+      .mockRejectedValueOnce(new Error("enter failed"))
+      .mockResolvedValueOnce(undefined);
+    renderCard({ canEdit: true, onRequestEdit });
+
+    const editBtn = screen.getByLabelText(EDIT_IN_PLACE);
+    fireEvent.click(editBtn);
+    expect(await screen.findByRole("alert")).toHaveTextContent("enter failed");
+
+    fireEvent.click(editBtn);
+    await waitFor(() => expect(onRequestEdit).toHaveBeenCalledTimes(2));
+    await waitFor(() => expect(screen.queryByRole("alert")).not.toBeInTheDocument());
+
+    onRequestEdit.mockRejectedValueOnce(new Error("second failure"));
+    fireEvent.click(editBtn);
+    expect(await screen.findByRole("alert")).toHaveTextContent("second failure");
+    fireEvent.click(screen.getByRole("button", { name: "Dismiss error" }));
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+  });
 });

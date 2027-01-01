@@ -183,11 +183,20 @@ function writeJsonAtomically(path: string, value: unknown): void {
     // best-effort when parent already existed with different ownership
   }
   const temporary = `${path}.${process.pid}.${randomUUID()}.tmp`
-  writeFileSync(temporary, JSON.stringify(value, null, 2), {
-    encoding: 'utf-8',
-    mode: 0o600,
-  })
-  renameSync(temporary, path)
+  try {
+    writeFileSync(temporary, JSON.stringify(value, null, 2), {
+      encoding: 'utf-8',
+      mode: 0o600,
+    })
+    renameSync(temporary, path)
+  } catch (error) {
+    try {
+      unlinkSync(temporary)
+    } catch {
+      // best-effort cleanup
+    }
+    throw error
+  }
   try {
     chmodSync(path, 0o600)
   } catch {
@@ -360,8 +369,19 @@ export function resolveActiveServerLock(repoRoot?: string): ServerLock | null {
 
   const fallback = listServerLocks(expectedRepoRoot)[0]
   if (!fallback) {
-    if (!active || active.repoRoot !== expectedRepoRoot || !isLockProcessAlive(active)) {
-      removeServerLock(expectedRepoRoot)
+    if (active) {
+      const current = readServerLock(expectedRepoRoot)
+      const stillMatches =
+        current &&
+        current.pid === active.pid &&
+        current.startedAt === active.startedAt &&
+        current.sessionId === active.sessionId
+      if (
+        stillMatches &&
+        (current.repoRoot !== expectedRepoRoot || !isLockProcessAlive(current))
+      ) {
+        removeServerLock(expectedRepoRoot)
+      }
     }
     return null
   }
@@ -466,30 +486,48 @@ export function removeServerSession(lock: ServerLock): void {
  * blocked event loop cannot answer, so the probe fails and the lock is
  * skipped as "stale" — leaving `server.json` behind on every clean exit.
  */
+const sleepSyncSignal = new Int32Array(new SharedArrayBuffer(4))
+
+function sleepSync(ms: number): void {
+  Atomics.wait(sleepSyncSignal, 0, 0, ms)
+}
+
 export function removeServerLockIfOwned(repoRoot: string, pid: number, ownerId: string): boolean {
-  const cleanupLease = acquireServerStartupLease(repoRoot, `cleanup-${ownerId}`)
-  if (!cleanupLease) return false
+  let removed = false
+  const directory = sessionsPath(repoRoot)
   try {
-    const owned: ServerLock[] = []
-    const active = readServerLock(repoRoot)
-    if (active && active.pid === pid && active.ownerId === ownerId) owned.push(active)
-    const directory = sessionsPath(repoRoot)
-    try {
-      for (const entry of readdirSync(directory, { withFileTypes: true })) {
-        if (!entry.isFile() || !entry.name.endsWith('.json')) continue
-        try {
-          const candidate = JSON.parse(readFileSync(join(directory, entry.name), 'utf-8')) as ServerLock
-          if (candidate.pid === pid && candidate.ownerId === ownerId) owned.push(candidate)
-        } catch {
-          // Malformed session record — not ours to repair here.
+    for (const entry of readdirSync(directory, { withFileTypes: true })) {
+      if (!entry.isFile() || !entry.name.endsWith('.json')) continue
+      const path = join(directory, entry.name)
+      try {
+        const candidate = JSON.parse(readFileSync(path, 'utf-8')) as ServerLock
+        if (candidate.pid === pid && candidate.ownerId === ownerId) {
+          rmSync(path, { force: true })
+          removed = true
         }
+      } catch {
+        // Malformed session record — not ours to repair here.
       }
-    } catch {
-      // A repository with no registry yet simply has no sessions directory.
     }
-    if (owned.length === 0) return false
-    for (const lock of owned) removeServerSession(lock)
-    return true
+  } catch {
+    // A repository with no registry yet simply has no sessions directory.
+  }
+
+  let cleanupLease: ServerStartupLease | null = null
+  for (let attempt = 0; attempt < 5; attempt += 1) {
+    cleanupLease = acquireServerStartupLease(repoRoot, `cleanup-${ownerId}`)
+    if (cleanupLease) break
+    if (attempt < 4) sleepSync(20)
+  }
+  if (!cleanupLease) return removed
+
+  try {
+    const active = readServerLock(repoRoot)
+    if (active && active.pid === pid && active.ownerId === ownerId) {
+      removeServerSession(active)
+      removed = true
+    }
+    return removed
   } finally {
     cleanupLease.release()
   }

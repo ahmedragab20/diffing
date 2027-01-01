@@ -21,10 +21,61 @@ export interface CommentUpdateFields {
 
 }
 
+export interface CommentAnchorUpdate {
+  id: string
+  side?: ReviewComment['side']
+  lineNumber: number
+  startLineNumber?: number
+}
+
+function applyUpdateFields(comment: ReviewComment, fields: CommentUpdateFields): void {
+  if (fields.body !== undefined) comment.body = fields.body
+  if (fields.status !== undefined) comment.status = fields.status
+  if (fields.side !== undefined) comment.side = fields.side
+  if (fields.lineNumber !== undefined) comment.lineNumber = fields.lineNumber
+  if ('startLineNumber' in fields) {
+    if (fields.startLineNumber === undefined || fields.startLineNumber === comment.lineNumber) {
+      delete comment.startLineNumber
+    } else {
+      comment.startLineNumber = fields.startLineNumber
+    }
+  } else if (fields.lineNumber !== undefined && comment.startLineNumber === comment.lineNumber) {
+    delete comment.startLineNumber
+  }
+}
+
+function applyAnchorUpdates(
+  comments: ReviewComment[],
+  updates: CommentAnchorUpdate[],
+): { updated: number; skipped: number } {
+  const byId = new Map<string, ReviewComment>()
+  for (const comment of comments) byId.set(comment.id, comment)
+  let updated = 0
+  let skipped = 0
+  for (const u of updates) {
+    const comment = byId.get(u.id)
+    if (!comment) {
+      skipped++
+      continue
+    }
+    if (u.side !== undefined) comment.side = u.side
+    comment.lineNumber = u.lineNumber
+    if (u.startLineNumber === undefined || u.startLineNumber === u.lineNumber) {
+      delete comment.startLineNumber
+    } else {
+      comment.startLineNumber = u.startLineNumber
+    }
+    updated++
+  }
+  return { updated, skipped }
+}
+
 export interface CommentStore {
   getAll(): Promise<ReviewComment[]>
   add(comment: ReviewComment): Promise<ReviewComment>
   update(id: string, fields: CommentUpdateFields): Promise<ReviewComment | null>
+  /** Batch-update comment anchors in one atomic read-modify-write, skipping missing IDs. */
+  updateAnchors(updates: CommentAnchorUpdate[]): Promise<{ updated: number; skipped: number }>
   /** Resolve every open comment in one write. Returns how many were updated. */
   resolveAllOpen(): Promise<number>
   remove(id: string): Promise<boolean>
@@ -48,12 +99,27 @@ export class InMemoryCommentStore implements CommentStore {
   async update(id: string, fields: CommentUpdateFields): Promise<ReviewComment | null> {
     const comment = this.comments.find((c) => c.id === id)
     if (!comment) return null
-    if (fields.body !== undefined) comment.body = fields.body
-    if (fields.status !== undefined) comment.status = fields.status
-    if (fields.side !== undefined) comment.side = fields.side
-    if (fields.lineNumber !== undefined) comment.lineNumber = fields.lineNumber
-    if (fields.startLineNumber !== undefined) comment.startLineNumber = fields.startLineNumber
+    applyUpdateFields(comment, fields)
     return comment
+  }
+
+  async updateAnchors(updates: CommentAnchorUpdate[]): Promise<{ updated: number; skipped: number }> {
+    let updated = 0
+    let skipped = 0
+    for (const u of updates) {
+      const fields: CommentUpdateFields = {
+        lineNumber: u.lineNumber,
+        startLineNumber:
+          u.startLineNumber === undefined || u.startLineNumber === u.lineNumber
+            ? undefined
+            : u.startLineNumber,
+        ...(u.side !== undefined ? { side: u.side } : {}),
+      }
+      const next = await this.update(u.id, fields)
+      if (!next) skipped++
+      else updated++
+    }
+    return { updated, skipped }
   }
 
   async resolveAllOpen(): Promise<number> {
@@ -176,13 +242,18 @@ export class FileCommentStore implements CommentStore {
       const index = comments.findIndex((c) => c.id === id)
       if (index === -1) return null
       const comment = comments[index]
-      if (fields.body !== undefined) comment.body = fields.body
-      if (fields.status !== undefined) comment.status = fields.status
-      if (fields.side !== undefined) comment.side = fields.side
-      if (fields.lineNumber !== undefined) comment.lineNumber = fields.lineNumber
-      if (fields.startLineNumber !== undefined) comment.startLineNumber = fields.startLineNumber
+      applyUpdateFields(comment, fields)
       await this.save(comments)
       return comment
+    })
+  }
+
+  async updateAnchors(updates: CommentAnchorUpdate[]): Promise<{ updated: number; skipped: number }> {
+    return this.enqueueMutation(async () => {
+      const comments = await this.getAll()
+      const result = applyAnchorUpdates(comments, updates)
+      if (result.updated > 0) await this.save(comments)
+      return result
     })
   }
 

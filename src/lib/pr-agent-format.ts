@@ -60,7 +60,7 @@ export function buildPrOverviewPayload(session: PrSession): PrOverviewPayload {
   let outdated = 0
   for (const t of threads) {
     if (t.isOutdated) outdated++
-    if (t.isResolved) resolved++
+    if (t.isResolved === true) resolved++
     else unresolved++
   }
   return {
@@ -128,6 +128,7 @@ export interface ThreadListItem {
   startSide?: 'LEFT' | 'RIGHT' | null
   author: string | null
   resolved: boolean
+  resolutionUnknown?: boolean
   outdated: boolean
   state: PrExistingComment['state']
   createdAt: string
@@ -182,7 +183,7 @@ export function paginatePrThreads(
 
   let filtered = session.existingComments ?? []
   if (opts.unresolvedOnly) {
-    filtered = filtered.filter((t) => !t.isResolved)
+    filtered = filtered.filter((t) => t.isResolved !== true)
   }
   if (pathFilter) {
     filtered = filtered.filter((t) => (t.path ?? '').toLowerCase().includes(pathFilter))
@@ -219,7 +220,8 @@ export function paginatePrThreads(
       side: t.side,
       startSide: t.startSide,
       author: t.author?.login ?? null,
-      resolved: Boolean(t.isResolved),
+      resolved: t.isResolved === true,
+      ...(t.isResolved === undefined ? { resolutionUnknown: true } : {}),
       outdated: Boolean(t.isOutdated),
       state: t.state,
       createdAt: t.createdAt,
@@ -361,8 +363,9 @@ export function formatPrReviewThreads(
     const authorAttr = t.author ? ` author="${escapeAttr(t.author)}"` : ''
     const threadIdAttr = t.threadId ? ` threadId="${escapeAttr(t.threadId)}"` : ''
     const stateAttr = t.state ? ` state="${t.state}"` : ''
+    const resolutionUnknownAttr = t.resolutionUnknown ? ' resolutionUnknown="true"' : ''
     lines.push(
-      `  <thread id="${t.id}"${threadIdAttr}${pathAttr}${sideAttr}${lineAttr}${stateAttr} resolved="${t.resolved}" outdated="${t.outdated}" replyCount="${t.replyCount}" repliesReturned="${t.repliesReturned}"${t.repliesNextCursor == null ? '' : ` repliesNextCursor="${t.repliesNextCursor}"`}${authorAttr}>`,
+      `  <thread id="${t.id}"${threadIdAttr}${pathAttr}${sideAttr}${lineAttr}${stateAttr} resolved="${t.resolved}"${resolutionUnknownAttr} outdated="${t.outdated}" replyCount="${t.replyCount}" repliesReturned="${t.repliesReturned}"${t.repliesNextCursor == null ? '' : ` repliesNextCursor="${t.repliesNextCursor}"`}${authorAttr}>`,
     )
     lines.push(`    <body${t.bodyTruncated ? ' truncated="true"' : ''}><![CDATA[${cdata(t.body)}]]></body>`)
     if (t.replies.length > 0) {

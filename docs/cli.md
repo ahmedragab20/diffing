@@ -284,7 +284,7 @@ present. Pipes and redirects continue to emit standard terminal diff output.
 
 **Sync** wait: blocks until the user clicks **"Send to agent"**, then streams review comments as XML to `stdout`.
 
-Prefer **async handoff** when the human may take a while: share `diffing url` / the UI link, end the agent turn, and resume later with one `await-review` (or `diffing comments --open`) when they say the review is ready. Use this blocking command when they are reviewing now or explicitly asked you to wait.
+Prefer **async handoff** when the human may take a while: share `diffing url` / the UI link, end the agent turn, and resume later with `diffing await-review --replay-last` (or `diffing comments --open`) when they say the review is ready. Use plain `diffing await-review` when waiting for the next handoff round (it defaults `sinceRound` to the current round).
 
 ```bash
 diffing await-review [options]
@@ -292,7 +292,8 @@ diffing await-review [options]
 
 - **Options**:
   - `-t, --timeout <seconds>`: Maximum duration to block (default: `570` seconds).
-  - `--since <round>`: Last received review round. Omit to collect the latest cached handoff, including one sent before this command started. Pass the previous `DIFFING_REVIEW_ROUND` to wait for the next round.
+  - `--since <round>`: Last received review round. Omit to wait for the **next** round (`sinceRound` defaults to the server's current round). Pass the previous `DIFFING_REVIEW_ROUND` to resume from a specific round.
+  - `--replay-last`: Set `sinceRound` to `max(0, round - 1)` so resuming asynchronously collects the most recent handoff. Cannot be combined with `--since`.
 - **Behavior**:
   - Connects to the local server and establishes a long-polling request.
   - If a review is released, it prints the XML structured comments to `stdout` and prints the internal round number to `stderr` (`DIFFING_REVIEW_ROUND=N`).

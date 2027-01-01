@@ -81,7 +81,7 @@ describe("PrReviewToolbar", () => {
       screen.getByRole("button", { name: /back to local review/i }),
     );
     fireEvent.click(screen.getByRole("button", { name: /refresh/i }));
-    expect(navigate).toHaveBeenCalledWith("/");
+    expect(navigate).toHaveBeenCalledWith("/?local=1");
     expect(refresh).toHaveBeenCalledOnce();
   });
 });

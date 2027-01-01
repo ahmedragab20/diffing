@@ -329,17 +329,31 @@ export function PlanReviewApp() {
     const toolbar = toolbarRef.current
     if (!app || !toolbar) return
 
+    let rafId = 0
+    let lastHeight = -1
+
     const setOffset = () => {
-      const h = toolbar.getBoundingClientRect().height
+      const h = Math.round(toolbar.getBoundingClientRect().height)
+      if (h === lastHeight) return
+      lastHeight = h
       app.style.setProperty('--plan-toolbar-offset', `${h}px`)
     }
 
     setOffset()
     if (typeof ResizeObserver === 'undefined') return
 
-    const ro = new ResizeObserver(setOffset)
+    const ro = new ResizeObserver(() => {
+      if (rafId) return
+      rafId = requestAnimationFrame(() => {
+        rafId = 0
+        setOffset()
+      })
+    })
     ro.observe(toolbar)
-    return () => ro.disconnect()
+    return () => {
+      if (rafId) cancelAnimationFrame(rafId)
+      ro.disconnect()
+    }
   }, [loaded, isLoading])
 
   // Vim keyboard shortcuts

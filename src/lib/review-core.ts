@@ -78,6 +78,8 @@ const permissionFor = (command: ReviewCommand): ReviewPermission => {
 
 /** Authoritative local review transitions; transports supply trusted grants. */
 export class ReviewCore {
+  private cachedState: { version: number; state: DurableReviewState } | null = null;
+
   private constructor(
     private readonly store: Pick<ReviewStore, "version" | "read" | "transact" | "compact" | "close">,
     readonly identity: ReviewIdentity,
@@ -283,6 +285,12 @@ export class ReviewCore {
   compact() { return this.store.compact(); }
 
   private project(): DurableReviewState {
+    const version = this.store.version;
+    if (this.cachedState && this.cachedState.version === version) {
+      const check = this.store.read(version, 1);
+      if (check.latest === version) return structuredClone(this.cachedState.state);
+      this.cachedState = null;
+    }
     const history: ReviewTransaction[] = [];
     let after = 0;
     do {
@@ -292,6 +300,8 @@ export class ReviewCore {
       if (page.next <= after) throw new ReviewStoreError("corrupt_store");
       after = page.next;
     } while (true);
-    return project(history, this.identity);
+    const projected = project(history, this.identity);
+    this.cachedState = { version: projected.version, state: projected };
+    return structuredClone(projected);
   }
 }

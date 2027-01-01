@@ -47,6 +47,8 @@ vi.mock("../lib/git.js", () => ({
   listRepoFiles: vi.fn(() => []),
   revertHunk: vi.fn(),
   getHunkHistory: vi.fn(() => []),
+  clearTabSizeCache: vi.fn(),
+  getGitDir: vi.fn(() => ""),
 }));
 
 vi.mock("../lib/settings.js", () => ({
@@ -427,6 +429,81 @@ describe("POST /api/comments/:id/apply-suggestion", () => {
     expect(body.conflict).toBe(true);
     const comments = await listComments(app);
     expect(comments[0].status).toBe("open");
+  });
+
+  it("matches indented and dash-prefixed disk lines against diff-marker anchors without false 409", async () => {
+    const indentedBytes = Buffer.from("  const x = 1;\n");
+    spies.read.mockResolvedValue({ bytes: indentedBytes, sha256: hash(indentedBytes) });
+    await store.add({
+      id: "indented-1",
+      filePath: "indented.ts",
+      side: "additions",
+      lineNumber: 1,
+      lineContent: "+  const x = 1;",
+      body: "```suggestion\n  const x = 2;\n```",
+      status: "open",
+      replies: [],
+      createdAt: 2,
+    });
+    const r1 = await postJson(
+      app,
+      "/api/comments/indented-1/apply-suggestion",
+      {},
+    );
+    expect(r1.status).toBe(200);
+    expect(spies.write).toHaveBeenLastCalledWith(
+      "indented.ts",
+      Buffer.from("  const x = 2;\n"),
+      { expectedSha256: hash(indentedBytes) },
+    );
+
+    const dashBytes = Buffer.from("- item\n");
+    spies.read.mockResolvedValue({ bytes: dashBytes, sha256: hash(dashBytes) });
+    await store.add({
+      id: "dash-1",
+      filePath: "notes.md",
+      side: "additions",
+      lineNumber: 1,
+      lineContent: "+- item",
+      body: "```suggestion\n- updated\n```",
+      status: "open",
+      replies: [],
+      createdAt: 3,
+    });
+    const r2 = await postJson(
+      app,
+      "/api/comments/dash-1/apply-suggestion",
+      {},
+    );
+    expect(r2.status).toBe(200);
+    expect(spies.write).toHaveBeenLastCalledWith(
+      "notes.md",
+      Buffer.from("- updated\n"),
+      { expectedSha256: hash(dashBytes) },
+    );
+  });
+
+  it("returns 409 when a disk line has drifted to a leading + prefix vs an unprefixed anchor", async () => {
+    const driftedBytes = Buffer.from("+ const x = 1;\n");
+    spies.read.mockResolvedValue({ bytes: driftedBytes, sha256: hash(driftedBytes) });
+    await store.add({
+      id: "drifted-1",
+      filePath: "drifted.ts",
+      side: "additions",
+      lineNumber: 1,
+      lineContent: "  const x = 1;",
+      body: "```suggestion\n  const x = 2;\n```",
+      status: "open",
+      replies: [],
+      createdAt: 4,
+    });
+    const res = await postJson(
+      app,
+      "/api/comments/drifted-1/apply-suggestion",
+      {},
+    );
+    expect(res.status).toBe(409);
+    expect(spies.write).not.toHaveBeenCalled();
   });
 });
 

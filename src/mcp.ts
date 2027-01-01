@@ -20,8 +20,10 @@ import { formatPlanReview } from "./lib/plan-format.js";
 import {
 	diffScopeKey,
 	sameDiffScope,
+	sameServerSession,
 	acquireServerStartupLease,
 	isLockAlive,
+	listServerLocks,
 	resolveActiveServerLock,
 	removeServerLock,
 	removeServerLockIfOwned,
@@ -29,6 +31,7 @@ import {
 	type ServerLock,
 	type ServerStartupLease,
 } from "./lib/server-lock.js";
+import { fetchSessionApi } from "./lib/session-fetch.js";
 import { startServer } from "./server.js";
 import { probeLockReviewUiSync } from "./lib/lock-probe.js";
 import {
@@ -179,6 +182,7 @@ export interface CreateMcpServerOptions {
 	startServerFn?: typeof startServer;
 	now?: () => number;
 	readLock?: (repoRoot: string) => ServerLock | null;
+	listLocks?: (repoRoot: string) => ServerLock[];
 	writeLock?: (lock: ServerLock) => void;
 	removeLock?: (repoRoot: string) => void;
 	lockIsAlive?: (lock: ServerLock, repoRoot: string) => boolean;
@@ -187,6 +191,9 @@ export interface CreateMcpServerOptions {
 		ownerId: string,
 	) => ServerStartupLease | null;
 	reviewUiIsReachable?: (lock: ServerLock) => boolean;
+	onOwnedServerStarted?: (
+		server: Awaited<ReturnType<typeof startServer>>,
+	) => void;
 }
 
 interface SessionStatus {
@@ -213,7 +220,7 @@ async function requestJson<T>(
 	try {
 		const headers = new Headers(init?.headers);
 		if (authToken) headers.set(SESSION_TOKEN_HEADER, authToken);
-		response = await fetch(joinSessionApiUrl(base, path), { ...init, headers });
+		response = await fetchSessionApi(joinSessionApiUrl(base, path), { ...init, headers });
 	} catch (error) {
 		if (error instanceof Error && error.name === "AbortError") {
 			throw new Error(
@@ -531,6 +538,14 @@ export function createMcpServer(options: CreateMcpServerOptions): McpServer {
 	const startServerFn = options.startServerFn ?? startServer;
 	const now = options.now ?? Date.now;
 	const readLock = options.readLock ?? resolveActiveServerLock;
+	const listLocks =
+		options.listLocks ??
+		(options.readLock
+			? (root) => {
+					const lock = readLock(root);
+					return lock ? [lock] : [];
+				}
+			: listServerLocks);
 	const writeLock = options.writeLock ?? writeServerLock;
 	const removeLock = options.removeLock ?? removeServerLock;
 	const lockIsAlive = options.lockIsAlive ?? isLockAlive;
@@ -574,11 +589,15 @@ export function createMcpServer(options: CreateMcpServerOptions): McpServer {
 		return lock && lockIsAlive(lock, repoRoot) ? lock : null;
 	}
 
-	function ensureReusableLock(lock: ServerLock): void {
-		if (
+	function isForeignMcpLock(lock: ServerLock): boolean {
+		return (
 			lock.owner === "mcp" &&
 			(lock.pid !== process.pid || lock.ownerId !== ownerId)
-		) {
+		);
+	}
+
+	function ensureReusableLock(lock: ServerLock): void {
+		if (isForeignMcpLock(lock)) {
 			throw new Error(
 				`A different diffing MCP connection (${lock.pid}/${lock.ownerId ?? "legacy"}) owns this repository session. ` +
 					"Its web server lifecycle is tied to that MCP connection; stop it or wait for it to exit, then retry.",
@@ -638,12 +657,8 @@ export function createMcpServer(options: CreateMcpServerOptions): McpServer {
 		return session;
 	}
 
-	function requestSessionJson<T>(
-		session: LiveSession,
-		path: string,
-		init: RequestInit = {},
-	): Promise<T> {
-		const headers = new Headers(init.headers);
+	function sessionHeaders(session: LiveSession, initHeaders?: HeadersInit): Headers {
+		const headers = new Headers(initHeaders);
 		if (session.lock.mode === "tui") {
 			if (!session.lock.capability)
 				throw new Error("The TUI lock is missing its API capability.");
@@ -651,12 +666,36 @@ export function createMcpServer(options: CreateMcpServerOptions): McpServer {
 		} else if (session.lock.authToken) {
 			headers.set(SESSION_TOKEN_HEADER, session.lock.authToken);
 		}
+		return headers;
+	}
+
+	function requestSessionJson<T>(
+		session: LiveSession,
+		path: string,
+		init: RequestInit = {},
+	): Promise<T> {
+		const headers = sessionHeaders(session, init.headers);
 		return requestJson<T>(
 			session.apiOrigin,
 			path,
 			{ ...init, headers },
 			session.lock.authToken,
 		);
+	}
+
+	async function requestSessionText(
+		session: LiveSession,
+		path: string,
+		init: RequestInit = {},
+	): Promise<string> {
+		const headers = sessionHeaders(session, init.headers);
+		const response = await fetchSessionApi(
+			joinSessionApiUrl(session.apiOrigin, path),
+			{ ...init, headers },
+		);
+		const text = await response.text();
+		if (!response.ok) throw new Error(text || response.statusText);
+		return text;
 	}
 
 	function requestBaseJson<T>(path: string, init?: RequestInit): Promise<T> {
@@ -745,6 +784,7 @@ export function createMcpServer(options: CreateMcpServerOptions): McpServer {
 		const mode = lock.mode ?? "web";
 		const url = lockUrl(lock);
 		const inaccessible = url === null;
+		const foreignMcp = isForeignMcpLock(lock);
 		return {
 			repository: repoRoot,
 			serverState: "running",
@@ -752,13 +792,15 @@ export function createMcpServer(options: CreateMcpServerOptions): McpServer {
 			url,
 			managedBy: lock.owner === "mcp" ? "mcp" : "user",
 			diffArgs: lock.diffArgs ?? [],
-			nextAction: inaccessible
-				? "This session is not loopback-only, so MCP will not connect to it. End it manually and call start_review_session."
-				: mode === "tui"
-					? "Use bounded diff_summary/diff_files/diff_hunks/diff_slice/diff_search, then local review tools."
-					: mode === "gh-pr"
-						? "Use gh_overview, then diff_summary→diff_files→diff_hunks/diff_slice/diff_search. For discussion use gh_list_threads (prefer unresolvedOnly). Do not fetch the full patch via get_diff."
-						: "Prefer diff_summary→diff_files→diff_slice over get_diff. Use plan-review tools when gating implementation.",
+			nextAction: foreignMcp
+				? `A different diffing MCP connection (${lock.pid}/${lock.ownerId ?? "legacy"}) owns this session. Stop that MCP connection or wait for it to exit, then call start_review_session.`
+				: inaccessible
+					? "This session is not loopback-only, so MCP will not connect to it. End it manually and call start_review_session."
+					: mode === "tui"
+						? "Use bounded diff_summary/diff_files/diff_hunks/diff_slice/diff_search, then local review tools."
+						: mode === "gh-pr"
+							? "Use gh_overview, then diff_summary→diff_files→diff_hunks/diff_slice/diff_search. For discussion use gh_list_threads (prefer unresolvedOnly). Do not fetch the full patch via get_diff."
+							: "Prefer diff_summary→diff_files→diff_slice over get_diff. Use plan-review tools when gating implementation.",
 		};
 	}
 
@@ -882,7 +924,31 @@ export function createMcpServer(options: CreateMcpServerOptions): McpServer {
 					};
 				};
 
-				const beforeLease = liveLock();
+				const findCandidate = (): ServerLock | null => {
+					if (selectedLock && lockIsAlive(selectedLock, repoRoot)) return selectedLock;
+					selectedLock = null;
+					const candidates = listLocks(repoRoot).filter((candidate) =>
+						lockIsAlive(candidate, repoRoot),
+					);
+					const active = readLock(repoRoot);
+					if (
+						active &&
+						lockIsAlive(active, repoRoot) &&
+						!candidates.some((candidate) => sameServerSession(candidate, active))
+					) {
+						candidates.unshift(active);
+					}
+					const compatible = candidates.find(
+						(candidate) =>
+							!isForeignMcpLock(candidate) &&
+							isLoopbackHost(candidate.host) &&
+							(candidate.mode ?? "web") === "web" &&
+							sameScope(candidate, requestedScope, diffArgs),
+					);
+					return compatible ?? candidates[0] ?? null;
+				};
+
+				const beforeLease = findCandidate();
 				if (beforeLease) return reuse(beforeLease);
 
 				const lease = acquireStartupLease(repoRoot, ownerId);
@@ -896,7 +962,7 @@ export function createMcpServer(options: CreateMcpServerOptions): McpServer {
 				try {
 					// Cross-process race guard: the lease winner must recheck server.json
 					// because another process may have completed startup before acquisition.
-					const afterLease = liveLock();
+					const afterLease = findCandidate();
 					if (afterLease) return reuse(afterLease);
 
 					const authToken = generateSessionToken();
@@ -941,6 +1007,7 @@ export function createMcpServer(options: CreateMcpServerOptions): McpServer {
 						);
 					}
 					selectedLock = lock;
+					options.onOwnedServerStarted?.(started);
 					return {
 						status: "started",
 						repository: repoRoot,
@@ -1284,15 +1351,10 @@ export function createMcpServer(options: CreateMcpServerOptions): McpServer {
 			if (author) params.set("author", author);
 			if (fullBody) params.set("fullBody", "true");
 			if (format === "xml") {
-				const headers = new Headers();
-				if (session.lock.authToken)
-					headers.set(SESSION_TOKEN_HEADER, session.lock.authToken);
-				const res = await fetch(
-					joinSessionApiUrl(session.apiOrigin, `/api/gh/threads?${params}`),
-					{ headers },
+				const text = await requestSessionText(
+					session,
+					`/api/gh/threads?${params}`,
 				);
-				const text = await res.text();
-				if (!res.ok) throw new Error(text || res.statusText);
 				return textResult(text, { result: { format: "xml", xml: text } });
 			}
 			const result = await requestSessionJson<Record<string, unknown>>(
@@ -1338,15 +1400,10 @@ export function createMcpServer(options: CreateMcpServerOptions): McpServer {
 			if (fullBody) params.set("fullBody", "true");
 			if (state) params.set("state", state);
 			if (format === "xml") {
-				const headers = new Headers();
-				if (session.lock.authToken)
-					headers.set(SESSION_TOKEN_HEADER, session.lock.authToken);
-				const res = await fetch(
-					joinSessionApiUrl(session.apiOrigin, `/api/gh/reviews?${params}`),
-					{ headers },
+				const text = await requestSessionText(
+					session,
+					`/api/gh/reviews?${params}`,
 				);
-				const text = await res.text();
-				if (!res.ok) throw new Error(text || res.statusText);
 				return textResult(text, { result: { format: "xml", xml: text } });
 			}
 			const result = await requestSessionJson<Record<string, unknown>>(
@@ -1469,11 +1526,12 @@ export function createMcpServer(options: CreateMcpServerOptions): McpServer {
 				body: z.string().optional(),
 				dryRun: z.boolean().optional(),
 				pendingReviewId: z.number().int().positive().optional(),
+				expectedHeadSha: z.string().optional(),
 			},
 			outputSchema: { result: z.unknown() },
 			annotations: { ...MUTATING, openWorldHint: true, destructiveHint: false },
 		},
-		async ({ decision, body, dryRun, pendingReviewId }) => {
+		async ({ decision, body, dryRun, pendingReviewId, expectedHeadSha }) => {
 			const session = requireGhPrSession();
 			const result = await requestSessionJson<Record<string, unknown>>(
 				session,
@@ -1486,6 +1544,7 @@ export function createMcpServer(options: CreateMcpServerOptions): McpServer {
 						body: body ?? "",
 						dryRun: dryRun === true,
 						pendingReviewId,
+						...(expectedHeadSha ? { expectedHeadSha } : {}),
 					}),
 				},
 			);
@@ -1504,11 +1563,12 @@ export function createMcpServer(options: CreateMcpServerOptions): McpServer {
 				reviewId: z.number().int().positive(),
 				event: z.enum(["APPROVE", "REQUEST_CHANGES", "COMMENT"]),
 				body: z.string().optional(),
+				attachDrafts: z.boolean().optional(),
 			},
 			outputSchema: { result: z.unknown() },
 			annotations: { ...MUTATING, openWorldHint: true, destructiveHint: false },
 		},
-		async ({ reviewId, event, body }) => {
+		async ({ reviewId, event, body, attachDrafts }) => {
 			const session = requireGhPrSession();
 			const result = await requestSessionJson<Record<string, unknown>>(
 				session,
@@ -1516,7 +1576,11 @@ export function createMcpServer(options: CreateMcpServerOptions): McpServer {
 				{
 					method: "POST",
 					headers: { "Content-Type": "application/json" },
-					body: JSON.stringify({ event, body }),
+					body: JSON.stringify({
+						event,
+						body,
+						...(attachDrafts !== undefined ? { attachDrafts } : {}),
+					}),
 				},
 			);
 			return textResult(JSON.stringify(result), { result });
@@ -1659,9 +1723,9 @@ export function createMcpServer(options: CreateMcpServerOptions): McpServer {
 				lineNumber: z
 					.number()
 					.int()
-					.positive()
+					.nonnegative()
 					.describe(
-						"Target line number on the selected side (bottom of range if multi-line).",
+						"Target line number on the selected side (0 for file-level comment, or bottom of range if multi-line).",
 					),
 				startLineNumber: z
 					.number()
@@ -3722,14 +3786,31 @@ export async function startMcpServer(
 	// once before constructing the server keeps every tool on the same repo.
 	process.chdir(repoRoot);
 	const ownerId = randomUUID();
-	const server = createMcpServer({ repoRoot, ownerId });
+	let ownedServer: Awaited<ReturnType<typeof startServer>> | null = null;
+	const server = createMcpServer({
+		repoRoot,
+		ownerId,
+		onOwnedServerStarted: (started) => {
+			ownedServer = started;
+		},
+	});
 	const cleanupOwnedSession = () => {
 		removeServerLockIfOwned(repoRoot, process.pid, ownerId);
 	};
+	let shuttingDown = false;
+	const shutdown = async () => {
+		if (shuttingDown) return;
+		shuttingDown = true;
+		cleanupOwnedSession();
+		await ownedServer?.close?.().catch(() => {});
+		process.exit(0);
+	};
 	process.once("exit", cleanupOwnedSession);
+	process.once("SIGINT", () => void shutdown());
+	process.once("SIGTERM", () => void shutdown());
 	// Once the MCP client disconnects, an owned HTTP server would otherwise
 	// keep the stdio process alive. Exiting tears down that in-process server;
 	// the ownership check above ensures a reused user server is never touched.
-	process.stdin.once("end", () => process.exit(0));
+	process.stdin.once("end", () => void shutdown());
 	await server.connect(new StdioServerTransport());
 }

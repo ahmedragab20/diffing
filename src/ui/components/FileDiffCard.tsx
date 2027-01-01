@@ -14,7 +14,6 @@ import {
   registerDiffTarget,
   scheduleDiffNavigation,
 } from "../lib/diffNavigation";
-import { effectiveDiffStyle } from "../lib/diffLayout";
 import { findDiffLine } from "../lib/diffRows";
 import { openDefinitionPeek } from "../lib/definitionPeek";
 import {
@@ -187,6 +186,8 @@ interface FileDiffCardProps {
   /** Published GitHub threads, anchored to their PR diff line when possible. */
   existingComments?: PrExistingComment[];
   diffStyle: "split" | "unified";
+  /** Shared narrow-container split override computed once by DiffViewer. */
+  narrowForSplit?: boolean;
   tabSize: number;
   viewed: boolean;
   theme: string;
@@ -218,7 +219,7 @@ interface FileDiffCardProps {
     startLineNumber?: number,
     severity?: import("../../lib/types").CommentSeverity,
   ) => void | Promise<unknown>;
-  onDeleteComment: (id: string) => void;
+  onDeleteComment: (id: string) => void | Promise<unknown>;
   onAddSelectionToAsk?: (selection: AiDiffSelection) => void;
   onReplyExisting?: (commentId: number, body: string) => Promise<void>;
   onEditExisting?: (commentId: number, body: string) => Promise<void>;
@@ -287,6 +288,7 @@ export const FileDiffCard = memo(function FileDiffCard({
   annotations,
   existingComments = [],
   diffStyle,
+  narrowForSplit,
   tabSize,
   viewed,
   theme,
@@ -359,29 +361,58 @@ export const FileDiffCard = memo(function FileDiffCard({
   const [localContextExpanded, setLocalContextExpanded] = useState(
     expandContextByDefault,
   );
+  const userToggledCollapseRef = useRef(false);
+  const userToggledExpandRef = useRef(false);
+  const hasBeenExpandedRef = useRef(!initialCollapsed);
+  const prevAutoCollapseThresholdRef = useRef(autoCollapseLineThreshold);
   // In-place editing forces full-file context: the editor's document must be
   // the whole new file so a save never truncates a partial patch.
-  const editing = editSession != null;
+  const editing = canEdit && editSession != null;
   const contextExpanded = !readOnlyPatch && (editing ? true : localContextExpanded);
   const [revertingHunk, setRevertingHunk] = useState<number | null>(null);
   const [revertError, setRevertError] = useState<string | null>(null);
   const [previewHunkIndex, setPreviewHunkIndex] = useState<number | null>(null);
   const [editEntryError, setEditEntryError] = useState<string | null>(null);
+  const [enteringEdit, setEnteringEdit] = useState(false);
+  const enteringEditRef = useRef(false);
   /** Live selection text for edit-mode comment drafts (patch arrays are stale mid-session). */
   const selectionContentRef = useRef<string | null>(null);
   const cardRef = useRef<HTMLDivElement>(null);
-  const [cardWidth, setCardWidth] = useState(0);
+  const [fallbackNarrowForSplit, setFallbackNarrowForSplit] = useState(false);
   useLayoutEffect(() => {
+    if (narrowForSplit !== undefined) return;
     const el = cardRef.current;
     if (!el) return;
-    const update = () => setCardWidth(el.getBoundingClientRect().width);
-    update();
+    let rafId = 0;
+    let lastWidth = -1;
+    const applyWidth = (rawWidth: number) => {
+      const width = Math.round(rawWidth);
+      if (width <= 0 || width === lastWidth) return;
+      lastWidth = width;
+      setFallbackNarrowForSplit((prev) =>
+        width < 710 ? true : width > 730 ? false : prev,
+      );
+    };
+    applyWidth(el.getBoundingClientRect().width);
     if (typeof ResizeObserver === "undefined") return;
-    const observer = new ResizeObserver(update);
+    const observer = new ResizeObserver((entries) => {
+      const nextWidth =
+        entries[0]?.contentRect.width ?? el.getBoundingClientRect().width;
+      if (rafId) return;
+      rafId = requestAnimationFrame(() => {
+        rafId = 0;
+        applyWidth(el.getBoundingClientRect().width || nextWidth);
+      });
+    });
     observer.observe(el);
-    return () => observer.disconnect();
-  }, [collapsed]);
-  const layoutDiffStyle = effectiveDiffStyle(diffStyle, cardWidth);
+    return () => {
+      if (rafId) cancelAnimationFrame(rafId);
+      observer.disconnect();
+    };
+  }, [collapsed, narrowForSplit]);
+  const effectiveNarrowForSplit = narrowForSplit ?? fallbackNarrowForSplit;
+  const layoutDiffStyle =
+    diffStyle === "split" && effectiveNarrowForSplit ? "unified" : diffStyle;
   const rendererRef = useRef<{
     node: HTMLElement;
     instance: VirtualizedFileDiff<CardAnnotationMetadata>;
@@ -408,6 +439,7 @@ export const FileDiffCard = memo(function FileDiffCard({
     () =>
       registerDiffTarget(filePath, {
         reveal: () => {
+          hasBeenExpandedRef.current = true;
           setCollapsed(false);
           setBodyMounted(true);
         },
@@ -521,6 +553,26 @@ export const FileDiffCard = memo(function FileDiffCard({
     if (previousViewed.current !== viewed) setCollapsed(viewed);
     previousViewed.current = viewed;
   }, [viewed]);
+
+  useEffect(() => {
+    if (!collapsed) hasBeenExpandedRef.current = true;
+  }, [collapsed]);
+
+  useEffect(() => {
+    const thresholdChanged =
+      prevAutoCollapseThresholdRef.current !== autoCollapseLineThreshold;
+    prevAutoCollapseThresholdRef.current = autoCollapseLineThreshold;
+    if (userToggledCollapseRef.current || viewed) return;
+    if (!thresholdChanged && hasBeenExpandedRef.current) return;
+    setCollapsed(
+      autoCollapseLineThreshold > 0 && lineTotal > autoCollapseLineThreshold,
+    );
+  }, [autoCollapseLineThreshold, lineTotal, viewed]);
+
+  useEffect(() => {
+    if (userToggledExpandRef.current) return;
+    setLocalContextExpanded(expandContextByDefault);
+  }, [expandContextByDefault]);
 
   useEffect(() => {
     if (bodyMounted || collapsed) return;
@@ -680,9 +732,7 @@ export const FileDiffCard = memo(function FileDiffCard({
 
   const openPending = useCallback((next: PendingComment) => {
     const normalized = normalizePendingRange(next);
-    if (!draftSessionRef.current) {
-      draftSessionRef.current = crypto.randomUUID();
-    }
+    draftSessionRef.current = `${normalized.side}:${normalized.lineNumber}`;
     setPending(normalized);
     setSelectedRange(selectedRangeFromPending(normalized));
     setLiveSelectionCount(0);
@@ -693,6 +743,11 @@ export const FileDiffCard = memo(function FileDiffCard({
     setSelectedRange(null);
     setLiveSelectionCount(0);
     draftSessionRef.current = null;
+    selectionContentRef.current = null;
+    // Release Pierre's pinned selectedRange so the gutter "+" follows hover again
+    // after canceling or submitting a comment (handleSelectionStart stays untouched
+    // so live drags keep their selection).
+    rendererRef.current?.instance.setSelectedLines(null);
   }, []);
 
   useEffect(() => {
@@ -768,12 +823,17 @@ export const FileDiffCard = memo(function FileDiffCard({
 
   const handleRequestEdit = async (e: React.MouseEvent) => {
     e.stopPropagation();
-    if (!onRequestEdit || editEntryError) return;
+    if (!onRequestEdit || enteringEditRef.current) return;
+    enteringEditRef.current = true;
+    setEnteringEdit(true);
+    setEditEntryError(null);
     try {
       await onRequestEdit(filePath);
-      setEditEntryError(null);
     } catch (err: any) {
       setEditEntryError(err?.message ?? "Failed to enter edit mode");
+    } finally {
+      enteringEditRef.current = false;
+      setEnteringEdit(false);
     }
   };
 
@@ -1106,8 +1166,9 @@ export const FileDiffCard = memo(function FileDiffCard({
   ) => {
     if ("_pending" in annotation.metadata) {
       if (!pending) return null;
-      const session = draftSessionRef.current ?? "open";
-      const draftKey = `new:${filePath}:${pending.side}:${session}`;
+      const pendingSessionKey =
+        draftSessionRef.current ?? `${pending.side}:${pending.lineNumber}`;
+      const draftKey = `new:${filePath}:${pendingSessionKey}`;
       // Edit-mode drafts carry their own line content (the live selection
       // text) because the patch arrays are stale mid-session.
       const lineContent =
@@ -1120,8 +1181,12 @@ export const FileDiffCard = memo(function FileDiffCard({
       const ordered = pendingOrderedRange(pending);
       const bounds = pendingBounds;
       return (
-        <div data-pending-comment={session}>
+        <div
+          key={`pending:${pendingSessionKey}`}
+          data-pending-comment={pendingSessionKey}
+        >
           <CommentForm
+            key={`pending:${pendingSessionKey}`}
             draftKey={draftKey}
             lineContent={lineContent}
             aiSurface="diff"
@@ -1184,6 +1249,7 @@ export const FileDiffCard = memo(function FileDiffCard({
     if ("_existingPr" in annotation.metadata) {
       return (
         <ExistingPrCommentBubble
+          key={`gh:${annotation.metadata.comment.id}`}
           comment={annotation.metadata.comment}
           lineContent={getLineContent(
             annotation.side,
@@ -1199,9 +1265,11 @@ export const FileDiffCard = memo(function FileDiffCard({
         />
       );
     }
+    const comment = annotation.metadata as ReviewComment;
     return (
       <CommentBubble
-        comment={annotation.metadata as ReviewComment}
+        key={comment.id}
+        comment={comment}
         onDelete={onDeleteComment}
       />
     );
@@ -1215,6 +1283,7 @@ export const FileDiffCard = memo(function FileDiffCard({
     setPending(null);
     setSelectedRange(null);
     draftSessionRef.current = null;
+    selectionContentRef.current = null;
   }, []);
 
   const handleSelectionChange = useCallback(
@@ -1437,6 +1506,8 @@ export const FileDiffCard = memo(function FileDiffCard({
     >[]
   >(
     () => [
+      ...lineAnnotations,
+      ...existingLineAnnotations,
       ...(pending
         ? [
             {
@@ -1446,16 +1517,39 @@ export const FileDiffCard = memo(function FileDiffCard({
             },
           ]
         : []),
-      ...lineAnnotations,
-      ...existingLineAnnotations,
     ],
     [pending, lineAnnotations, existingLineAnnotations],
+  );
+
+  const fullContextOldFile = useMemo(
+    () => ({ name: oldFilePath, contents: oldContent ?? "" }),
+    [oldFilePath, oldContent],
+  );
+  const fullContextNewFile = useMemo(
+    () => ({ name: filePath, contents: newContent ?? "" }),
+    [filePath, newContent],
+  );
+  const editSeedContent = editSession?.seedContent ?? "";
+  const editNewFile = useMemo(
+    () => ({ name: filePath, contents: editSeedContent }),
+    [filePath, editSeedContent],
+  );
+
+  const isDeferred = !collapsed && !bodyMounted;
+  const deferredIntrinsicHeight = Math.max(
+    120,
+    Math.round(lineTotal * Math.round(fontSize * 1.7) + 80),
   );
 
   return (
     <div
       ref={cardRef}
-      className={`file-diff-card ${viewed ? "file-diff-viewed" : ""} ${collapsed ? "file-diff-collapsed" : ""}`}
+      className={`file-diff-card ${viewed ? "file-diff-viewed" : ""} ${collapsed ? "file-diff-collapsed" : ""} ${isDeferred ? "file-diff-deferred" : ""}`}
+      style={
+        isDeferred
+          ? { containIntrinsicSize: `auto ${deferredIntrinsicHeight}px` }
+          : undefined
+      }
       id={id}
       data-file-path={filePath}
     >
@@ -1499,6 +1593,7 @@ export const FileDiffCard = memo(function FileDiffCard({
       <div
         className="file-diff-card-header"
         onClick={() => {
+          userToggledCollapseRef.current = true;
           const next = !collapsed;
           setCollapsed(next);
           onCardToggleCollapse?.(filePath, next);
@@ -1568,6 +1663,7 @@ export const FileDiffCard = memo(function FileDiffCard({
                   if (fileSearch?.filePath === filePath) {
                     fileSearch.close();
                   } else {
+                    userToggledCollapseRef.current = true;
                     setCollapsed(false);
                     onOpenFileSearch(filePath);
                   }
@@ -1593,7 +1689,10 @@ export const FileDiffCard = memo(function FileDiffCard({
             >
               <button
                 className={`file-diff-icon-btn ${contextExpanded ? "is-active" : ""}`}
-                onClick={() => setLocalContextExpanded((v) => !v)}
+                onClick={() => {
+                  userToggledExpandRef.current = true;
+                  setLocalContextExpanded((v) => !v);
+                }}
                 disabled={contentsLoading}
                 aria-label={
                   contentsLoading
@@ -1635,6 +1734,7 @@ export const FileDiffCard = memo(function FileDiffCard({
                 <button
                   className="file-diff-icon-btn"
                   onClick={handleRequestEdit}
+                  disabled={enteringEdit}
                   aria-label="Edit file in place"
                 >
                   <PenLine size={13} />
@@ -1688,6 +1788,7 @@ export const FileDiffCard = memo(function FileDiffCard({
             <button
               className="file-diff-icon-btn"
               onClick={() => {
+                userToggledCollapseRef.current = true;
                 setCollapsed(false);
                 setShowFileCommentForm(true);
               }}
@@ -1746,7 +1847,19 @@ export const FileDiffCard = memo(function FileDiffCard({
           onClick={(e) => e.stopPropagation()}
         >
           <AlertCircle size={11} />
-          {editing && editSession?.error ? editSession.error : editEntryError}
+          <span>
+            {editing && editSession?.error ? editSession.error : editEntryError}
+          </span>
+          {!editing && editEntryError && (
+            <button
+              type="button"
+              className="file-diff-edit-error-close"
+              aria-label="Dismiss error"
+              onClick={() => setEditEntryError(null)}
+            >
+              <X size={11} />
+            </button>
+          )}
         </div>
       )}
 
@@ -1805,19 +1918,23 @@ export const FileDiffCard = memo(function FileDiffCard({
         (() => {
           const previewHunk = fileDiff.hunks[previewHunkIndex];
           if (!previewHunk) return null;
-          const previewDeletedLines = fileDiff.deletionLines.slice(
-            previewHunk.deletionLineIndex,
-            previewHunk.deletionLineIndex +
-              (previewHunk.deletionCount ?? previewHunk.deletionLines ?? 0),
-          );
-          const previewAddedLines = fileDiff.additionLines.slice(
-            previewHunk.additionLineIndex,
-            previewHunk.additionLineIndex +
-              (previewHunk.additionStart !== undefined &&
-              previewHunk.additionLines !== undefined
-                ? previewHunk.additionLines
-                : (previewHunk.additionCount ?? 0)),
-          );
+          const previewDeletedLines: string[] = [];
+          const previewAddedLines: string[] = [];
+          for (const segment of previewHunk.hunkContent ?? []) {
+            if (segment.type !== "change") continue;
+            previewDeletedLines.push(
+              ...fileDiff.deletionLines.slice(
+                segment.deletionLineIndex,
+                segment.deletionLineIndex + segment.deletions,
+              ),
+            );
+            previewAddedLines.push(
+              ...fileDiff.additionLines.slice(
+                segment.additionLineIndex,
+                segment.additionLineIndex + segment.additions,
+              ),
+            );
+          }
           return (
             <Modal
               open={previewHunkIndex !== null}
@@ -1932,8 +2049,8 @@ export const FileDiffCard = memo(function FileDiffCard({
             <DiffMinimap
               fileDiff={fileDiff}
               filePath={filePath}
-              onJump={(path, line) => {
-                scrollToLine(path, line, "additions");
+              onJump={(path, line, side) => {
+                scrollToLine(path, line, side ?? "additions");
               }}
             />
           )}
@@ -2025,8 +2142,8 @@ export const FileDiffCard = memo(function FileDiffCard({
                 | { _existingPr: true; comment: PrExistingComment }
               >
                 key={`edit-${editSession.sessionKey}`}
-                oldFile={{ name: oldFilePath, contents: oldContent ?? "" }}
-                newFile={{ name: filePath, contents: editSession.seedContent }}
+                oldFile={fullContextOldFile}
+                newFile={editNewFile}
                 edit
                 onEditChange={(event) =>
                   onEditChange?.(filePath, event.file, event.lineAnnotations)
@@ -2045,8 +2162,8 @@ export const FileDiffCard = memo(function FileDiffCard({
                 | { _pending: true }
                 | { _existingPr: true; comment: PrExistingComment }
               >
-                oldFile={{ name: oldFilePath, contents: oldContent ?? "" }}
-                newFile={{ name: filePath, contents: newContent ?? "" }}
+                oldFile={fullContextOldFile}
+                newFile={fullContextNewFile}
                 options={fullContextRendererOptions}
                 metrics={virtualMetrics}
                 // Only control selection while a draft is open — never push null mid-drag.

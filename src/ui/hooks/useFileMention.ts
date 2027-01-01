@@ -39,6 +39,8 @@ export interface UseFileMentionResult {
   onSelect: (path: string) => void;
   setFocusedIndex: (i: number) => void;
   setTextareaRef: (el: HTMLTextAreaElement | null) => void;
+  textareaEl: HTMLTextAreaElement | null;
+  dismiss: () => void;
 }
 
 export function useFileMention(
@@ -192,6 +194,8 @@ export function useFileMention(
       }
       if (e.key === "Escape") {
         e.preventDefault();
+        e.stopPropagation?.();
+        e.nativeEvent?.stopImmediatePropagation?.();
         setMention(null);
         return true;
       }
@@ -205,6 +209,8 @@ export function useFileMention(
     [commitSelection],
   );
 
+  const dismiss = useCallback(() => setMention(null), []);
+
   return {
     isOpen,
     results: items,
@@ -216,5 +222,7 @@ export function useFileMention(
     onSelect,
     setFocusedIndex,
     setTextareaRef,
+    textareaEl,
+    dismiss,
   };
 }

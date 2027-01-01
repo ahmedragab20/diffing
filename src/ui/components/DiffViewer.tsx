@@ -1,4 +1,4 @@
-import { memo, useEffect, useState } from "react";
+import { memo, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { GitCompare } from "lucide-react";
 import { Virtualizer } from "@pierre/diffs";
 import { VirtualizerContext } from "@pierre/diffs/react";
@@ -67,7 +67,7 @@ interface DiffViewerProps {
     startLineNumber?: number,
     severity?: import("../../lib/types").CommentSeverity,
   ) => void;
-  onDeleteComment: (id: string) => void;
+  onDeleteComment: (id: string) => void | Promise<unknown>;
   onAddSelectionToAsk?: (selection: AiDiffSelection) => void;
   onReplyExisting?: (commentId: number, body: string) => Promise<void>;
   onEditExisting?: (commentId: number, body: string) => Promise<void>;
@@ -220,9 +220,57 @@ export const DiffViewer = memo(function DiffViewer({
     return () => virtualizer.cleanUp();
   }, [virtualizer]);
 
+  const containerRef = useRef<HTMLDivElement>(null);
+  const lastMeasuredWidthRef = useRef(-1);
+  const [narrowForSplit, setNarrowForSplit] = useState(false);
+  const hasFiles = files.length > 0;
+  const watchSplitWidth = hasFiles && diffStyle === "split";
+  useLayoutEffect(() => {
+    if (!watchSplitWidth) {
+      lastMeasuredWidthRef.current = -1;
+      setNarrowForSplit(false);
+      return;
+    }
+    const el = containerRef.current;
+    if (!el) return;
+    const width = Math.round(el.getBoundingClientRect().width);
+    if (width <= 0 || width === lastMeasuredWidthRef.current) return;
+    lastMeasuredWidthRef.current = width;
+    setNarrowForSplit((prev) =>
+      width < 710 ? true : width > 730 ? false : prev,
+    );
+  }, [watchSplitWidth]);
+  useEffect(() => {
+    const el = containerRef.current;
+    if (!watchSplitWidth || !el) return;
+    let rafId = 0;
+    const measure = () => {
+      rafId = 0;
+      const width = Math.round(el.getBoundingClientRect().width);
+      if (width <= 0 || width === lastMeasuredWidthRef.current) return;
+      lastMeasuredWidthRef.current = width;
+      setNarrowForSplit((prev) =>
+        width < 710 ? true : width > 730 ? false : prev,
+      );
+    };
+    const schedule = () => {
+      if (rafId) return;
+      rafId = requestAnimationFrame(measure);
+    };
+    window.addEventListener("resize", schedule, { passive: true });
+    window.addEventListener("pointerup", schedule, { passive: true });
+    document.addEventListener("transitionend", schedule, { passive: true });
+    return () => {
+      if (rafId) cancelAnimationFrame(rafId);
+      window.removeEventListener("resize", schedule);
+      window.removeEventListener("pointerup", schedule);
+      document.removeEventListener("transitionend", schedule);
+    };
+  }, [watchSplitWidth]);
+
   // Callers (App) already sort with sortFilesByName — re-sorting here was pure
   // CPU cost on every parent re-render of large diffs.
-  if (files.length === 0) {
+  if (!hasFiles) {
     return (
       <div className="empty-state" role="status">
         <div className="empty-state-icon" aria-hidden="true">
@@ -238,7 +286,7 @@ export const DiffViewer = memo(function DiffViewer({
 
   return (
     <VirtualizerContext.Provider value={virtualizer ?? undefined}>
-      <div className="diff-viewer">
+      <div className="diff-viewer" ref={containerRef}>
         {files.map((file) => {
           const filePath = file.name;
           const binaryInfo = binaryFiles.get(filePath);
@@ -264,6 +312,7 @@ export const DiffViewer = memo(function DiffViewer({
                 existingCommentsMap?.get(filePath) ?? emptyExistingComments
               }
               diffStyle={diffStyle}
+              narrowForSplit={narrowForSplit}
               tabSize={tabSizeMap[filePath] ?? defaultTabSize}
               viewed={viewedFiles.has(filePath)}
               theme={theme}

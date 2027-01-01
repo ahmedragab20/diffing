@@ -1,6 +1,6 @@
 import { execFileSync } from "node:child_process";
 import type { DiffOptions } from "./diff-options.js";
-import { buildGitDiffArgs } from "./diff-options.js";
+import { buildDiffModifierArgs, buildGitDiffArgs } from "./diff-options.js";
 import { parseGitDiffHeaderPaths } from "./git-path.js";
 import {
   isGitRepo,
@@ -136,8 +136,10 @@ export function executeDiff(opts: DiffOptions): {
   }
 
   const patch = getGitDiff({
+    unstaged: opts.includeUnstaged,
     staged: opts.staged,
     untracked: opts.includeUntracked,
+    modifierArgs: buildDiffModifierArgs(opts),
   });
   return { patch, args: [] };
 }
@@ -176,8 +178,10 @@ export async function executeDiffAsync(opts: DiffOptions): Promise<{
   }
 
   const result = await getGitDiffAsync({
+    unstaged: opts.includeUnstaged,
     staged: opts.staged,
     untracked: opts.includeUntracked,
+    modifierArgs: buildDiffModifierArgs(opts),
   });
   // Test doubles still return a raw patch string.
   if (typeof result === "string") {

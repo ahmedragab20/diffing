@@ -22,7 +22,7 @@ import { useSearchSession } from "./hooks/useSearchSession";
 import { buildChangedLineKeys, buildDiffFileSet } from "./lib/diffIndex";
 import { countDiffChanges } from "./lib/diffStats";
 import { reconcileDiffFiles } from "./lib/reconcileDiffFiles";
-import { navigateToFile, cancelDiffNavigation } from "./lib/diffNavigation";
+import { navigateToFile, navigateToDiffLine, scheduleDiffNavigation, cancelDiffNavigation } from "./lib/diffNavigation";
 import { useCodeIntelCapabilities } from "./hooks/useCodeIntel";
 import { DefinitionPeek } from "./components/DefinitionPeek";
 import { SHIKI_THEME_MAP } from "./utils";
@@ -53,6 +53,7 @@ import { ZenBar } from "./components/ZenBar";
 import { SendReviewModal } from "./components/SendReviewModal";
 import { DiffOverviewBanner } from "./components/DiffOverviewBanner";
 import { DiffViewer, sortFilesByName } from "./components/DiffViewer";
+import { CommentActionsProvider, type CommentActions } from "./components/CommentActionsProvider";
 import { MergeConflictResolver } from "./components/MergeConflictResolver";
 import { FileTree, type FileTreeChipFilter } from "./components/FileTree";
 import { CommentTracker } from "./components/CommentTracker";
@@ -65,8 +66,9 @@ import { ThemeModal } from "./components/ThemeModal";
 import { FontPickerModal } from "./components/FontPickerModal";
 import { AlertTriangle, X } from "lucide-react";
 import {
-	fileContentFromPatch,
+	fileSideContentFromPatch,
 	markOutdatedComments,
+	type FileContentSides,
 } from "../lib/comment-outdated";
 import { parsePermalink } from "./lib/permalink";
 import { scrollToLine } from "./utils";
@@ -85,6 +87,60 @@ import {
 import { getPendingDiffSelection } from "./ai/pendingDiffSelection";
 import type { AiDiffSelection } from "../lib/ai/types";
 import type { CodeIntelSource } from "../lib/code-intel-source";
+
+const EMPTY_BINARY_FILES: import("./hooks/useDiff").BinaryFileInfo[] = [];
+
+function sameAnnotationList(
+	prev: {
+		side: ReviewComment["side"];
+		lineNumber: number;
+		metadata: ReviewComment;
+	}[],
+	next: {
+		side: ReviewComment["side"];
+		lineNumber: number;
+		metadata: ReviewComment;
+	}[],
+): boolean {
+	if (prev.length !== next.length) return false;
+	for (let i = 0; i < prev.length; i++) {
+		const a = prev[i]!;
+		const b = next[i]!;
+		if (a.side !== b.side || a.lineNumber !== b.lineNumber) return false;
+		const ma = a.metadata;
+		const mb = b.metadata;
+		if (ma === mb) continue;
+		if (
+			ma.id !== mb.id ||
+			ma.body !== mb.body ||
+			ma.status !== mb.status ||
+			ma.lineNumber !== mb.lineNumber ||
+			ma.startLineNumber !== mb.startLineNumber ||
+			ma.outdated !== mb.outdated ||
+			ma.severity !== mb.severity ||
+			ma.lineContent !== mb.lineContent
+		) {
+			return false;
+		}
+		const ra = ma.replies ?? [];
+		const rb = mb.replies ?? [];
+		if (ra.length !== rb.length) return false;
+		for (let j = 0; j < ra.length; j++) {
+			const r1 = ra[j]!;
+			const r2 = rb[j]!;
+			if (
+				r1.id !== r2.id ||
+				r1.body !== r2.body ||
+				r1.role !== r2.role ||
+				r1.model !== r2.model ||
+				r1.createdAt !== r2.createdAt
+			) {
+				return false;
+			}
+		}
+	}
+	return true;
+}
 
 export function App() {
 	const poolManager = useWorkerPool();
@@ -126,6 +182,7 @@ export function App() {
 		editComment,
 		editReply,
 		removeReply,
+		applySuggestion,
 		copyAllComments,
 		copyAllCommentsMarkdown,
 		agentActivity,
@@ -138,6 +195,26 @@ export function App() {
 		lastSend,
 	} = useComments();
 
+	const commentActions = useMemo<CommentActions>(
+		() => ({
+			addReply,
+			editComment,
+			resolveComment,
+			unresolveComment,
+			editReply,
+			removeReply,
+			applySuggestion,
+		}),
+		[
+			addReply,
+			editComment,
+			resolveComment,
+			unresolveComment,
+			editReply,
+			removeReply,
+			applySuggestion,
+		],
+	);
 	// In-place edit sessions (working-tree reviews only). The EditProvider
 	// factory stays stable across renders; the editor module is lazy-loaded
 	// on the first enterEdit.
@@ -163,10 +240,11 @@ export function App() {
 	// commit walk, no staged-only view). PR mode is covered by customMode.
 	const canEditScope = !customMode && !showMode && !settings.staged;
 
-	const [editConfirm, setEditConfirm] = useState<{
-		kind: "exit" | "discard";
-		path: string;
-	} | null>(null);
+	const [editConfirm, setEditConfirm] = useState<
+		| { kind: "exit" | "discard"; path: string }
+		| { kind: "scope"; options: { staged: boolean; untracked: boolean } }
+		| null
+	>(null);
 	const [editNotice, setEditNotice] = useState<string | null>(null);
 	useEffect(() => {
 		if (!editNotice) return;
@@ -200,10 +278,30 @@ export function App() {
 
 	const confirmEditAction = useCallback(() => {
 		if (!editConfirm) return;
-		if (editConfirm.kind === "exit") exitEdit(editConfirm.path);
-		else discardEdit(editConfirm.path);
+		if (editConfirm.kind === "scope") {
+			for (const path of editSessions.keys()) exitEdit(path);
+			startTransition(() => {
+				updateSettings(editConfirm.options);
+			});
+		} else if (editConfirm.kind === "exit") {
+			exitEdit(editConfirm.path);
+		} else {
+			discardEdit(editConfirm.path);
+		}
 		setEditConfirm(null);
-	}, [editConfirm, exitEdit, discardEdit]);
+	}, [editConfirm, editSessions, exitEdit, discardEdit, updateSettings]);
+
+	useEffect(() => {
+		if (canEditScope || editSessions.size === 0) return;
+		let hasDirty = false;
+		for (const [path, session] of editSessions) {
+			if (session.dirty) hasDirty = true;
+			else exitEdit(path);
+		}
+		if (hasDirty) {
+			setEditNotice("Left working-tree scope with unsaved edits still open.");
+		}
+	}, [canEditScope, editSessions, exitEdit]);
 
 	const toggleEditForFile = useCallback(
 		(path: string) => {
@@ -239,11 +337,14 @@ export function App() {
 	// multi-line comment as outdated the moment it was created.
 	const comments = useMemo(() => {
 		if (!patch) return rawComments;
-		const map = new Map<string, string>();
+		const map = new Map<string, FileContentSides>();
 		for (const c of rawComments) {
 			if (map.has(c.filePath)) continue;
-			const content = fileContentFromPatch(patch, c.filePath);
-			if (content !== undefined) map.set(c.filePath, content);
+			const additions = fileSideContentFromPatch(patch, c.filePath, "additions");
+			const deletions = fileSideContentFromPatch(patch, c.filePath, "deletions");
+			if (additions !== undefined || deletions !== undefined) {
+				map.set(c.filePath, { additions, deletions });
+			}
 		}
 		return markOutdatedComments(rawComments, map);
 	}, [rawComments, patch]);
@@ -335,10 +436,14 @@ export function App() {
 	}, [sinceLastAvailable, chipFilter]);
 	/** null = all commits in show mode; number = focus one commit's patch */
 	const [commitWalkIndex, setCommitWalkIndex] = useState<number | null>(null);
+	const commitsKey = useMemo(
+		() => commits.map((c) => c.sha).join(","),
+		[commits],
+	);
 	useEffect(() => {
-		// Reset walk when the commit list changes (new show range).
+		// Reset walk only when the commit list actually changes (new show range).
 		setCommitWalkIndex(null);
-	}, [commits]);
+	}, [commitsKey]);
 	const sidebarWidthRef = useRef(sidebarWidth);
 	sidebarWidthRef.current = sidebarWidth;
 	const appRef = useRef<HTMLDivElement>(null);
@@ -605,32 +710,37 @@ export function App() {
 		}
 	}, [addSelectionToAsk, aiRailOpen]);
 
+	const isSingleCommitView = showMode && commitWalkIndex != null;
+	const activeBinaryFiles = isSingleCommitView ? EMPTY_BINARY_FILES : binaryFiles;
+
 	const files = useMemo(() => {
 		if (!activePatch) return [];
 		try {
 			const parsed = parsePatchFiles(activePatch);
 			const parsedFiles = parsed.flatMap((p) => p.files);
 
-			// Add synthetic entries for binary files not already in parsed output
-			const existingNames = new Set(parsedFiles.map((f) => f.name));
-			for (const bf of binaryFiles) {
-				if (!existingNames.has(bf.path)) {
-					const syntheticFile: FileDiffMetadata = {
-						name: bf.path,
-						type:
-							bf.type === "added" || bf.type === "untracked"
-								? "new"
-								: bf.type === "deleted"
-									? "deleted"
-									: "change",
-						hunks: [],
-						splitLineCount: 0,
-						unifiedLineCount: 0,
-						isPartial: true,
-						deletionLines: [],
-						additionLines: [],
-					};
-					parsedFiles.push(syntheticFile);
+			// Add synthetic entries for top-level binary files only outside single-commit views.
+			if (!isSingleCommitView) {
+				const existingNames = new Set(parsedFiles.map((f) => f.name));
+				for (const bf of activeBinaryFiles) {
+					if (!existingNames.has(bf.path)) {
+						const syntheticFile: FileDiffMetadata = {
+							name: bf.path,
+							type:
+								bf.type === "added" || bf.type === "untracked"
+									? "new"
+									: bf.type === "deleted"
+										? "deleted"
+										: "change",
+							hunks: [],
+							splitLineCount: 0,
+							unifiedLineCount: 0,
+							isPartial: true,
+							deletionLines: [],
+							additionLines: [],
+						};
+						parsedFiles.push(syntheticFile);
+					}
 				}
 			}
 
@@ -655,7 +765,12 @@ export function App() {
 		} catch {
 			return [];
 		}
-	}, [activePatch, binaryFiles]);
+	}, [activePatch, activeBinaryFiles, isSingleCommitView]);
+
+	const viewedInDiffCount = useMemo(
+		() => files.reduce((n, f) => n + (viewedFiles.has(f.name) ? 1 : 0), 0),
+		[files, viewedFiles],
+	);
 	const codeIntelSources = useMemo(() => {
 		const sources = new Map<string, CodeIntelSource>();
 		const selected = showMode && commitWalkIndex != null ? commits[commitWalkIndex] : null;
@@ -720,35 +835,66 @@ export function App() {
 		activeFile,
 		setActiveFile,
 		explicitActiveFileRef,
+		undefined,
+		!loading,
 	);
 
 	// Deep links: ?file=&line=&side=&comment= — MUST sit after sortedFiles is
-	// declared (TDZ). Run once files are available.
-	const permalinkApplied = useRef(false);
+	// declared (TDZ). Comment links wait until comments load, then reveal the
+	// target file/line before scrolling the mounted comment into view.
+	const filePermalinkApplied = useRef(false);
+	const commentPermalinkApplied = useRef(false);
 	useEffect(() => {
-		if (permalinkApplied.current || loading || sortedFiles.length === 0) return;
+		if (loading || sortedFiles.length === 0) return;
 		if (typeof window === "undefined") return;
 		const target = parsePermalink(window.location.search);
 		if (!target.file && !target.comment) return;
-		permalinkApplied.current = true;
-		if (target.file) {
+
+		if (target.comment && !commentPermalinkApplied.current) {
+			const matched = comments.find((c) => c.id === target.comment);
+			if (!matched) return;
+			commentPermalinkApplied.current = true;
+			filePermalinkApplied.current = true;
+			explicitActiveFileRef.current = Date.now();
+			setActiveFile(matched.filePath);
+			const focusComment = () => {
+				const el = document.getElementById(`comment-${matched.id}`);
+				if (!el) return false;
+				el.scrollIntoView({
+					behavior: scrollBehavior(),
+					block: "center",
+				});
+				return true;
+			};
+			if (matched.lineNumber > 0) {
+				navigateToDiffLine(
+					matched.filePath,
+					matched.lineNumber,
+					matched.side,
+					focusComment,
+				);
+			} else {
+				navigateToFile(matched.filePath);
+				scheduleDiffNavigation(focusComment);
+			}
+			return;
+		}
+
+		if (target.file && !target.comment && !filePermalinkApplied.current) {
+			filePermalinkApplied.current = true;
 			explicitActiveFileRef.current = Date.now();
 			setActiveFile(target.file);
 			if (target.line != null) {
 				requestAnimationFrame(() => {
 					scrollToLine(target.file!, target.line!, target.side ?? "additions");
 				});
+			} else {
+				requestAnimationFrame(() => {
+					navigateToFile(target.file!);
+				});
 			}
 		}
-		if (target.comment) {
-			requestAnimationFrame(() => {
-				document.getElementById(`comment-${target.comment}`)?.scrollIntoView({
-					behavior: scrollBehavior(),
-					block: "center",
-				});
-			});
-		}
-	}, [loading, sortedFiles.length]);
+	}, [loading, sortedFiles.length, comments]);
 
 	const scrollToNextFile = useScrollToNextFile(sortedFiles);
 
@@ -792,11 +938,11 @@ export function App() {
 
 	const binaryFileMap = useMemo(() => {
 		const map = new Map<string, (typeof binaryFiles)[number]>();
-		for (const bf of binaryFiles) {
+		for (const bf of activeBinaryFiles) {
 			map.set(bf.path, bf);
 		}
 		return map;
-	}, [binaryFiles]);
+	}, [activeBinaryFiles]);
 
 	const prevAnnotationsRef = useRef<
 		Map<
@@ -837,9 +983,9 @@ export function App() {
 				metadata: c,
 			}));
 
-			// Compare with previous annotations for this file
+			// Compare with previous annotations for this file structurally
 			const prevList = prevAnnotationsRef.current.get(filePath);
-			if (prevList && JSON.stringify(prevList) === JSON.stringify(list)) {
+			if (prevList && sameAnnotationList(prevList, list)) {
 				nextMap.set(filePath, prevList);
 			} else {
 				nextMap.set(filePath, list);
@@ -900,11 +1046,18 @@ export function App() {
 
 	const handleDiffOptionsChange = useCallback(
 		(options: { staged: boolean; untracked: boolean }) => {
+			if (options.staged && editSessions.size > 0) {
+				if (editDirtyCount > 0) {
+					setEditConfirm({ kind: "scope", options });
+					return;
+				}
+				for (const path of editSessions.keys()) exitEdit(path);
+			}
 			startTransition(() => {
 				updateSettings(options);
 			});
 		},
-		[updateSettings],
+		[editSessions, editDirtyCount, exitEdit, updateSettings],
 	);
 
 	const handleDefaultTabSizeChange = useCallback(
@@ -1110,14 +1263,18 @@ export function App() {
 		setSidebarCollapsed((c) => !c);
 	}, []);
 
+	const activeFileRef = useRef(activeFile);
+	activeFileRef.current = activeFile;
+
 	// Walk the same filtered+sorted list DiffViewer renders. Using raw
 	// `files` (patch order) made J stop mid-list whenever the current file
 	// was last in patch order but not last on screen.
 	const navigateFile = useCallback(
 		(direction: "next" | "prev") => {
 			if (sortedFiles.length === 0) return;
-			const currentIndex = activeFile
-				? sortedFiles.findIndex((f) => f.name === activeFile)
+			const current = activeFileRef.current;
+			const currentIndex = current
+				? sortedFiles.findIndex((f) => f.name === current)
 				: -1;
 			const nextIndex =
 				direction === "next"
@@ -1125,11 +1282,12 @@ export function App() {
 					: Math.max(currentIndex - 1, 0);
 			const nextFile = sortedFiles[Math.max(0, nextIndex)]?.name;
 			if (!nextFile) return;
+			activeFileRef.current = nextFile;
 			explicitActiveFileRef.current = Date.now();
 			setActiveFile(nextFile);
 			navigateToFile(nextFile);
 		},
-		[sortedFiles, activeFile, setActiveFile],
+		[sortedFiles, setActiveFile],
 	);
 
 	/** Prev/next commit in `diffing show` multi-commit mode (`[` / `]`). */
@@ -1142,12 +1300,13 @@ export function App() {
 	);
 
 	const toggleActiveFileViewed = useCallback(() => {
-		if (!activeFile) return;
+		const current = activeFileRef.current;
+		if (!current) return;
 		explicitActiveFileRef.current = Date.now();
-		const isCurrentlyViewed = viewedFiles.has(activeFile);
-		setViewed(activeFile, !isCurrentlyViewed);
-		if (!isCurrentlyViewed) scrollToNextFile(activeFile);
-	}, [activeFile, viewedFiles, setViewed, scrollToNextFile]);
+		const isCurrentlyViewed = viewedFiles.has(current);
+		setViewed(current, !isCurrentlyViewed);
+		if (!isCurrentlyViewed) scrollToNextFile(current);
+	}, [viewedFiles, setViewed, scrollToNextFile]);
 
 	useEffect(
 		() => cancelDiffNavigation,
@@ -1205,8 +1364,8 @@ export function App() {
 			// even when the bar's input is not focused — never also exits zen.
 			onCloseFileSearch:
 				!overlayOpen && fileSearch.filePath ? fileSearch.close : undefined,
-			onNextSearchHit: nextHit,
-			onPrevSearchHit: prevHit,
+			onNextSearchHit: fileSearch.filePath ? fileSearch.next : nextHit,
+			onPrevSearchHit: fileSearch.filePath ? fileSearch.prev : prevHit,
 			onOpenTheme: () => setThemeModalOpen(true),
 			onOpenShortcuts: () => setShortcutsHelpOpen(true),
 			onToggleEdit:
@@ -1244,6 +1403,8 @@ export function App() {
 			togglePalette,
 			openFileSearch,
 			fileSearch.filePath,
+			fileSearch.next,
+			fileSearch.prev,
 			activeFile,
 			nextHit,
 			prevHit,
@@ -1583,7 +1744,7 @@ export function App() {
 							waitingAgents={waitingAgents}
 							sending={sending}
 							comments={comments}
-							viewedFileCount={viewedFiles.size}
+							viewedFileCount={viewedInDiffCount}
 							onEditComment={editComment}
 							onDeleteComment={removeComment}
 							zenMode={zenMode}
@@ -1714,48 +1875,50 @@ export function App() {
 									}}
 								/>
 							))}
-							<DiffViewer
-								files={sortedFiles}
-								diffStyle={settings.diffStyle}
-								tabSizeMap={tabSizeMap}
-								defaultTabSize={settings.defaultTabSize}
-								viewedFiles={viewedFiles}
-								binaryFiles={binaryFileMap}
-								theme={settings.theme || "rose-pine"}
-								editorIDE={settings.editorIDE}
-								lineDiffType={settings.lineDiffType}
-								lineWrap={settings.lineWrap}
-								diffIndicators={settings.diffIndicators}
-								showLineNumbers={settings.showLineNumbers}
-								hunkSeparators={settings.hunkSeparators}
-								lineHoverHighlight={settings.lineHoverHighlight}
-								fontSize={settings.fontSize}
-								monoFontFamily={monoFontFamily}
-								expandContextByDefault={settings.expandContextByDefault}
-								collapsedContextThreshold={settings.collapsedContextThreshold}
-								expansionLineCount={settings.expansionLineCount}
-								autoCollapseLineThreshold={settings.autoCollapseLineThreshold}
-								codeIntelEnabled={settings.codeIntel === true}
-								codeIntelSources={codeIntelSources}
-								editPredictionEnabled={settings.editPrediction === true}
-								staged={settings.staged}
-								onApplyEdits={applyServerEdits}
-								onViewedChange={handleViewedChange}
-								fileAnnotationsMap={fileAnnotationsMap}
-								onAddComment={addComment}
-								onDeleteComment={removeComment}
-								onAddSelectionToAsk={addSelectionToAsk}
-								canEdit={canEditScope}
-								editSessions={editSessions}
-								onRequestEdit={enterEdit}
-								onEditChange={handleEditChange}
-								onEditAttach={handleEditAttach}
-								onEditSave={saveEdit}
-								onEditDiscard={handleEditDiscard}
-								onEditExit={handleEditExit}
-								fileSearch={fileSearch}
-								onOpenFileSearch={openFileSearch}
-							/>
+							<CommentActionsProvider actions={commentActions}>
+								<DiffViewer
+									files={sortedFiles}
+									diffStyle={settings.diffStyle}
+									tabSizeMap={tabSizeMap}
+									defaultTabSize={settings.defaultTabSize}
+									viewedFiles={viewedFiles}
+									binaryFiles={binaryFileMap}
+									theme={settings.theme || "rose-pine"}
+									editorIDE={settings.editorIDE}
+									lineDiffType={settings.lineDiffType}
+									lineWrap={settings.lineWrap}
+									diffIndicators={settings.diffIndicators}
+									showLineNumbers={settings.showLineNumbers}
+									hunkSeparators={settings.hunkSeparators}
+									lineHoverHighlight={settings.lineHoverHighlight}
+									fontSize={settings.fontSize}
+									monoFontFamily={monoFontFamily}
+									expandContextByDefault={settings.expandContextByDefault}
+									collapsedContextThreshold={settings.collapsedContextThreshold}
+									expansionLineCount={settings.expansionLineCount}
+									autoCollapseLineThreshold={settings.autoCollapseLineThreshold}
+									codeIntelEnabled={settings.codeIntel === true}
+									codeIntelSources={codeIntelSources}
+									editPredictionEnabled={settings.editPrediction === true}
+									staged={settings.staged}
+									onApplyEdits={applyServerEdits}
+									onViewedChange={handleViewedChange}
+									fileAnnotationsMap={fileAnnotationsMap}
+									onAddComment={addComment}
+									onDeleteComment={removeComment}
+									onAddSelectionToAsk={addSelectionToAsk}
+									canEdit={canEditScope}
+									editSessions={editSessions}
+									onRequestEdit={enterEdit}
+									onEditChange={handleEditChange}
+									onEditAttach={handleEditAttach}
+									onEditSave={saveEdit}
+									onEditDiscard={handleEditDiscard}
+									onEditExit={handleEditExit}
+									fileSearch={fileSearch}
+									onOpenFileSearch={openFileSearch}
+								/>
+							</CommentActionsProvider>
 						</main>
 					</div>
 					<AiAssistantRail
@@ -1827,7 +1990,7 @@ export function App() {
 							onClose={() => setSendOpen(false)}
 							comments={comments}
 							totalFileCount={files.length}
-							viewedFileCount={viewedFiles.size}
+							viewedFileCount={viewedInDiffCount}
 							requireViewAllBeforeSend={settings.requireViewAllBeforeSend}
 							onEditComment={editComment}
 							onDeleteComment={removeComment}
@@ -1870,14 +2033,20 @@ export function App() {
 					<ConfirmDialog
 						open={editConfirm !== null}
 						title={
-							editConfirm?.kind === "exit" ? "Exit edit mode?" : "Discard edits?"
+							editConfirm?.kind === "scope"
+								? "Switch to staged diff?"
+								: editConfirm?.kind === "exit"
+									? "Exit edit mode?"
+									: "Discard edits?"
 						}
 						description={
-							editConfirm?.kind === "exit"
-								? "This file has unsaved changes. Discard them and exit edit mode?"
-								: "Discard all changes to this file since the last save?"
+							editConfirm?.kind === "scope"
+								? "Switching to staged diff closes working-tree edit sessions. Discard your unsaved edits and switch?"
+								: editConfirm?.kind === "exit"
+									? "This file has unsaved changes. Discard them and exit edit mode?"
+									: "Discard all changes to this file since the last save?"
 						}
-						confirmLabel="Discard"
+						confirmLabel={editConfirm?.kind === "scope" ? "Discard & switch" : "Discard"}
 						variant="danger"
 						onConfirm={confirmEditAction}
 						onCancel={() => setEditConfirm(null)}

@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { act, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { describe, expect, it, vi } from 'vitest'
 import { ExistingPrCommentBubble } from '../ExistingPrCommentBubble'
 
@@ -165,5 +165,49 @@ describe('ExistingPrCommentBubble GitHub actions', () => {
     const avatar = container.querySelector('img.pr-existing-avatar')
     expect(avatar).toHaveAttribute('src', `/api/gh/avatar?url=${encodeURIComponent(nextAvatarUrl)}`)
     expect(avatar).toHaveAttribute('alt', 'reviewer')
+  })
+
+  it('guards reply double-submit, supports Cmd+Enter submit, and scopes Escape cancel', async () => {
+    let resolveReply!: () => void
+    const onReply = vi.fn(() => new Promise<void>((resolve) => { resolveReply = resolve }))
+    render(<ExistingPrCommentBubble comment={comment} onReply={onReply} />)
+
+    fireEvent.click(screen.getByRole('button', { name: 'Reply on GitHub' }))
+    const box = screen.getByRole('textbox', { name: 'Reply body' })
+    fireEvent.change(box, { target: { value: 'Quick reply' } })
+    fireEvent.keyDown(box, { key: 'Enter', metaKey: true })
+    fireEvent.keyDown(box, { key: 'Enter', metaKey: true })
+    expect(onReply).toHaveBeenCalledTimes(1)
+    resolveReply()
+    await waitFor(() => expect(screen.queryByRole('textbox', { name: 'Reply body' })).not.toBeInTheDocument())
+
+    fireEvent.click(screen.getByRole('button', { name: 'Reply on GitHub' }))
+    const box2 = screen.getByRole('textbox', { name: 'Reply body' })
+    const esc = new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true })
+    const stopImmediate = vi.spyOn(esc, 'stopImmediatePropagation')
+    act(() => {
+      box2.dispatchEvent(esc)
+    })
+    expect(esc.defaultPrevented).toBe(true)
+    expect(stopImmediate).toHaveBeenCalled()
+    expect(screen.queryByRole('textbox', { name: 'Reply body' })).not.toBeInTheDocument()
+  })
+
+  it('clears stale error when opening and canceling Apply Suggestion dialog', async () => {
+    const onApplySuggestion = vi.fn().mockRejectedValue(new Error('head moved'))
+    render(
+      <ExistingPrCommentBubble
+        comment={{ ...comment, body: '```suggestion\nnext\n```' }}
+        lineContent="prev"
+        onApplySuggestion={onApplySuggestion}
+      />,
+    )
+
+    fireEvent.click(screen.getByRole('button', { name: 'Apply' }))
+    fireEvent.click(screen.getByRole('button', { name: 'Apply suggestion' }))
+    expect((await screen.findAllByText('head moved')).length).toBeGreaterThanOrEqual(1)
+
+    fireEvent.click(screen.getByRole('button', { name: 'Cancel' }))
+    expect(screen.queryByText('head moved')).not.toBeInTheDocument()
   })
 })

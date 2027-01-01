@@ -362,10 +362,8 @@ export function useComments() {
   );
 
   const removeComment = useCallback(
-    (id: string) => {
-      removeMutation.mutate(id);
-    },
-    [removeMutation.mutate],
+    (id: string) => removeMutation.mutateAsync(id),
+    [removeMutation.mutateAsync],
   );
 
   const editComment = useCallback(
@@ -374,17 +372,13 @@ export function useComments() {
   );
 
   const resolveComment = useCallback(
-    (id: string) => {
-      editMutation.mutate({ id, status: "resolved" });
-    },
-    [editMutation.mutate],
+    (id: string) => editMutation.mutateAsync({ id, status: "resolved" }),
+    [editMutation.mutateAsync],
   );
 
   const unresolveComment = useCallback(
-    (id: string) => {
-      editMutation.mutate({ id, status: "open" });
-    },
-    [editMutation.mutate],
+    (id: string) => editMutation.mutateAsync({ id, status: "open" }),
+    [editMutation.mutateAsync],
   );
 
   const addReply = useCallback(
@@ -393,10 +387,9 @@ export function useComments() {
   );
 
   const removeReply = useCallback(
-    (commentId: string, replyId: string) => {
-      removeReplyMutation.mutate({ commentId, replyId });
-    },
-    [removeReplyMutation.mutate],
+    (commentId: string, replyId: string) =>
+      removeReplyMutation.mutateAsync({ commentId, replyId }),
+    [removeReplyMutation.mutateAsync],
   );
 
   const editReply = useCallback(

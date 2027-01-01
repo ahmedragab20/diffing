@@ -70,6 +70,8 @@
     "test:ai:e2e": "node scripts/ai-browser.mjs",
     "test:search:e2e": "node scripts/search-browser.mjs",
     "test:plan:e2e": "node scripts/plan-browser.mjs",
+    "test:local-diff:e2e": "node scripts/local-diff-browser.mjs",
+    "test:gh-pr:e2e": "node scripts/gh-pr-browser.mjs",
     "verify:tui-bundle": "vitest run src/__tests__/native-bundle.test.ts src/__tests__/find-tui-binary.test.ts",
     "verify:release-bundle": "node scripts/verify-tui-bundle.mjs",
     "prepublishOnly": "pnpm run verify:release-bundle",

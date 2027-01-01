@@ -40,4 +40,33 @@ describe("reconcileDiffFiles", () => {
     const kept = patch("const n = 1");
     expect(reconcileDiffFiles([kept], [])).toEqual([]);
   });
+
+  it("reuses identical files even when cacheKey differs and detects hunk metadata changes", () => {
+    const [first] = reconcileDiffFiles([], [patch("const n = 1")]);
+    const incoming = patch("const n = 1");
+    incoming.cacheKey = "different-key";
+    expect(reconcileDiffFiles([first], [incoming])[0]).toBe(first);
+
+    const changedHunk = patch("const n = 1");
+    changedHunk.hunks[0].hunkContext = "function foo()";
+    const [replaced] = reconcileDiffFiles([first], [changedHunk]);
+    expect(replaced).not.toBe(first);
+    expect(replaced).toBe(changedHunk);
+    expect(replaced.cacheKey).not.toBe(first.cacheKey);
+  });
+
+  it("detects type, isPartial, and unifiedDiff changes", () => {
+    const [first] = reconcileDiffFiles([], [patch("const n = 1")]);
+
+    const partial = patch("const n = 1");
+    partial.isPartial = !first.isPartial;
+    expect(reconcileDiffFiles([first], [partial])[0]).not.toBe(first);
+
+    const changedType = patch("const n = 1");
+    changedType.type = "new";
+    expect(reconcileDiffFiles([first], [changedType])[0]).not.toBe(first);
+
+    const withUnified = Object.assign(patch("const n = 1"), { unifiedDiff: "a" });
+    expect(reconcileDiffFiles([first], [withUnified])[0]).not.toBe(first);
+  });
 });

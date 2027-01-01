@@ -145,6 +145,31 @@ describe('paginatePrThreads', () => {
     expect(full.threads[0].body).toContain('race condition')
   })
 
+  it('flags unknown resolution state instead of treating it as resolved', () => {
+    const session = sampleSession()
+    session.existingComments.push({
+      id: 4,
+      author: { login: 'dave' },
+      body: 'unknown resolution thread',
+      path: 'src/unknown.ts',
+      line: 5,
+      side: 'RIGHT',
+      createdAt: '2026-01-03T00:00:00.000Z',
+      updatedAt: '2026-01-03T00:00:00.000Z',
+      state: 'COMMENTED',
+      replies: [],
+      isOutdated: false,
+      isResolved: undefined,
+    })
+    const page = paginatePrThreads(session, { unresolvedOnly: true, fullBody: true })
+    expect(page.threads.map((t) => t.id)).toEqual([1, 4])
+    expect(page.threads[0].resolutionUnknown).toBeUndefined()
+    expect(page.threads[1].resolved).toBe(false)
+    expect(page.threads[1].resolutionUnknown).toBe(true)
+    const xml = formatPrReviewThreads(session, page.threads, undefined, page)
+    expect(xml).toContain('resolutionUnknown="true"')
+  })
+
   it('filters by path', () => {
     const page = paginatePrThreads(sampleSession(), { path: 'ui.tsx' })
     expect(page.total).toBe(1)

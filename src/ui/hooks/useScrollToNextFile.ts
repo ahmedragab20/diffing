@@ -43,32 +43,53 @@ export function decideScroll({
 }
 
 /** Explicit viewed-advance, not an effect of scrolling or ordinary collapse. */
-export function useScrollToNextFile(_files: FileDiffMetadata[]) {
+export function useScrollToNextFile(files: FileDiffMetadata[]) {
   const cancelRef = useRef<(() => void) | undefined>(undefined);
   const lastTarget = useRef<{ id: string; at: number } | null>(null);
+  const filesRef = useRef(files);
+  filesRef.current = files;
   useEffect(() => () => cancelRef.current?.(), []);
 
   return useCallback((path: string, opts?: ScrollToNextFileOptions) => {
-    const current = document.getElementById(`file-${path}`);
-    if (!current) return;
-    let next = current.nextElementSibling;
-    while (next && !next.id.startsWith("file-")) next = next.nextElementSibling;
-    if (!next) return;
-    const id = next.id;
+    const currentFiles = filesRef.current;
+    const reduce = opts?.reduce ?? prefersReducedMotion() ?? false;
+    let id: string | null = null;
+
+    if (currentFiles.length > 0) {
+      const decision = decideScroll({
+        files: currentFiles,
+        currentPath: path,
+        viewport: opts?.viewport,
+        reduce,
+      });
+      if (decision.targetId) {
+        id = decision.targetId;
+      } else if (currentFiles.some((file) => file.name === path)) {
+        // Explicit viewport guard rejected scrolling, or path is the last file.
+        return;
+      }
+    }
+
+    if (!id) {
+      const current = document.getElementById(`file-${path}`);
+      if (!current) return;
+      let next = current.nextElementSibling;
+      while (next && !next.id.startsWith("file-"))
+        next = next.nextElementSibling;
+      if (!next) return;
+      id = next.id;
+    }
+
     const now = Date.now();
     if (lastTarget.current?.id === id && now - lastTarget.current.at < 250)
       return;
     lastTarget.current = { id, at: now };
-    const reduce =
-      opts?.reduce ??
-      prefersReducedMotion() ??
-      false;
     let frame = 0;
     cancelRef.current = scheduleDiffNavigation(() => {
       if (++frame < 2) return false;
       document.getElementById(id)?.scrollIntoView({
         block: "start",
-        behavior: reduce ? "auto" : "smooth",
+        behavior: "auto",
       });
       return true;
     });

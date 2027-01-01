@@ -14,9 +14,14 @@ import { useFeedback } from '../hooks/useHaptics'
 import type { ReviewComment, ReviewDecision, ReviewMode } from '../../lib/types'
 import { fileName } from '../utils'
 import { MarkdownField } from './MarkdownField'
-import { useSubmitPanelSize, SUBMIT_PANEL_PRESETS } from '../hooks/useSubmitPanelSize'
+import {
+  useSubmitPanelSize,
+  SUBMIT_PANEL_PRESETS,
+  type UseSubmitPanelSize,
+} from '../hooks/useSubmitPanelSize'
 import { ConfirmDialog } from '../primitives/ConfirmDialog'
 import { useOptionalAi } from '../ai/AiContext'
+import { getDraft, setDraft, clearDraft } from '../drafts'
 
 interface SecretFinding {
   rule: string
@@ -29,8 +34,8 @@ export interface SendReviewPanelProps {
   totalFileCount: number
   viewedFileCount: number
   requireViewAllBeforeSend: boolean
-  onEditComment: (id: string, body: string) => void
-  onDeleteComment: (id: string) => void
+  onEditComment: (id: string, body: string) => void | Promise<unknown>
+  onDeleteComment: (id: string) => void | Promise<unknown>
   onSend: (
     decision: ReviewDecision,
     generalComment?: string,
@@ -46,13 +51,36 @@ export interface SendReviewPanelProps {
   onCancel: () => void
   /** Render the left edge width-resize handle. The centered dialog has none. */
   showLeftResize?: boolean
+  /** Optional initial overall review summary text. */
+  initialGeneral?: string
+  /** Optional storage scope key for persisting the overall review summary draft. */
+  draftKey?: string
   /**
    * Attached to the Approve verdict button so wrappers can make it the
    * initial focus on open (via Popover/Dialog initialFocus) — the user's
    * first action is usually picking a verdict, not a size preset.
    */
   initialFocusRef?: React.RefObject<HTMLButtonElement | null>
+  /** Lifted panel-size state from SendReviewPopover so drag handles guard dismiss. */
+  popoverStyle?: UseSubmitPanelSize['popoverStyle']
+  activePreset?: UseSubmitPanelSize['activePreset']
+  applyPreset?: UseSubmitPanelSize['applyPreset']
+  startResize?: UseSubmitPanelSize['startResize']
+  startLeftResize?: UseSubmitPanelSize['startLeftResize']
+  startCornerResize?: UseSubmitPanelSize['startCornerResize']
+  panelRef?: UseSubmitPanelSize['panelRef']
 }
+
+type LiftedPanelSize = Pick<
+  UseSubmitPanelSize,
+  | 'popoverStyle'
+  | 'activePreset'
+  | 'applyPreset'
+  | 'startResize'
+  | 'startLeftResize'
+  | 'startCornerResize'
+  | 'panelRef'
+>
 
 const VERDICT_OPTIONS: {
   value: ReviewDecision
@@ -99,7 +127,49 @@ const VERDICT_OPTIONS: {
  * the centered dialog opened with ⌘Enter (SendReviewModal) — both wrappers are
  * thin, so the two surfaces can never drift apart.
  */
-export function SendReviewPanel({
+export function SendReviewPanel(props: SendReviewPanelProps) {
+  const {
+    popoverStyle,
+    activePreset,
+    applyPreset,
+    startResize,
+    startLeftResize,
+    startCornerResize,
+    panelRef,
+  } = props
+  if (
+    popoverStyle &&
+    activePreset !== undefined &&
+    applyPreset &&
+    startResize &&
+    startLeftResize &&
+    startCornerResize &&
+    panelRef
+  ) {
+    return (
+      <SendReviewPanelView
+        {...props}
+        panelSize={{
+          popoverStyle,
+          activePreset,
+          applyPreset,
+          startResize,
+          startLeftResize,
+          startCornerResize,
+          panelRef,
+        }}
+      />
+    )
+  }
+  return <SendReviewPanelWithOwnSize {...props} />
+}
+
+function SendReviewPanelWithOwnSize(props: SendReviewPanelProps) {
+  const panelSize = useSubmitPanelSize()
+  return <SendReviewPanelView {...props} panelSize={panelSize} />
+}
+
+function SendReviewPanelView({
   comments,
   totalFileCount,
   viewedFileCount,
@@ -114,19 +184,45 @@ export function SendReviewPanel({
   onCopyMarkdown,
   onCancel,
   showLeftResize = true,
+  initialGeneral,
+  draftKey,
   initialFocusRef,
-}: SendReviewPanelProps) {
+  panelSize,
+}: SendReviewPanelProps & { panelSize: LiftedPanelSize }) {
   const { haptic, sound } = useFeedback()
-  const [general, setGeneral] = useState('')
+  const generalDraftKey =
+    draftKey ??
+    `send-review-general:${typeof window !== 'undefined' ? window.location.pathname : 'default'}`
+  const baselineGeneral = initialGeneral ?? ''
+  const hasStoredGeneralDraftRef = useRef(false)
+  const [general, setGeneral] = useState(() => {
+    const stored = getDraft(generalDraftKey)
+    if (stored) {
+      hasStoredGeneralDraftRef.current = true
+      return stored
+    }
+    return baselineGeneral
+  })
   const [verdict, setVerdict] = useState<ReviewDecision | null>(null)
   const [copied, setCopied] = useState(false)
   const [secretFindings, setSecretFindings] = useState<SecretFinding[] | null>(null)
-  const [forceConfirmed, setForceConfirmed] = useState(false)
+  const [unviewedConfirmed, setUnviewedConfirmed] = useState(false)
   const [unviewedConfirmOpen, setUnviewedConfirmOpen] = useState(false)
   const [submissionError, setSubmissionError] = useState<string | null>(null)
   const [aiDrafting, setAiDrafting] = useState(false)
   const [aiDraftError, setAiDraftError] = useState<string | null>(null)
+  const submittingRef = useRef(false)
   const ai = useOptionalAi()
+
+  useEffect(() => {
+    if (general.trim() && general !== baselineGeneral) {
+      hasStoredGeneralDraftRef.current = true
+      setDraft(general, generalDraftKey)
+    } else if (hasStoredGeneralDraftRef.current) {
+      hasStoredGeneralDraftRef.current = false
+      clearDraft(generalDraftKey)
+    }
+  }, [general, baselineGeneral, generalDraftKey])
   const {
     popoverStyle,
     activePreset,
@@ -135,7 +231,7 @@ export function SendReviewPanel({
     startLeftResize,
     startCornerResize,
     panelRef,
-  } = useSubmitPanelSize()
+  } = panelSize
 
   const handleCopy = async () => {
     if (onCopyComments) {
@@ -152,44 +248,49 @@ export function SendReviewPanel({
   const unviewedCount = Math.max(0, totalFileCount - viewedFileCount)
 
   const submitReview = async (force: boolean): Promise<'sent' | 'blocked' | 'error'> => {
-    if (!verdict) return 'blocked'
+    if (!verdict || submittingRef.current) return 'blocked'
+    submittingRef.current = true
     setSubmissionError(null)
     haptic('heavy')
     sound('send')
     const mode: ReviewMode = verdict === 'comment-only' ? 'comment-only' : 'standard'
     try {
       await onSend(verdict, general, mode, force)
+      hasStoredGeneralDraftRef.current = false
+      clearDraft(generalDraftKey)
       setGeneral('')
       setVerdict(null)
+      setUnviewedConfirmOpen(false)
       onCancel()
       setSecretFindings(null)
-      setForceConfirmed(false)
+      setUnviewedConfirmed(false)
       return 'sent'
     } catch (err: any) {
       // Surface structured secret findings so the reviewer can
       // either redact the credentials or explicitly force-send.
       if (err?.kind === 'secrets') {
         setSecretFindings(err.findings as SecretFinding[])
-        setForceConfirmed(false)
         return 'blocked'
       }
       setSubmissionError(err?.message ?? 'The review could not be sent. Please try again.')
       return 'error'
+    } finally {
+      submittingRef.current = false
     }
   }
 
   const handleSend = async () => {
-    if (!verdict) return
+    if (!verdict || submittingRef.current || sending) return
     // A design-system decision dialog keeps the reviewer in context while
     // preserving the view-all guard without invoking browser-native chrome.
-    if (requireViewAllBeforeSend && unviewedCount > 0 && !forceConfirmed) {
+    if (requireViewAllBeforeSend && unviewedCount > 0 && !unviewedConfirmed) {
       haptic('medium')
       setSubmissionError(null)
       setUnviewedConfirmOpen(true)
       return
     }
 
-    await submitReview(forceConfirmed)
+    await submitReview(false)
   }
 
   return (
@@ -202,7 +303,6 @@ export function SendReviewPanel({
             role="separator"
             aria-orientation="vertical"
             aria-label="Resize submit panel width"
-            tabIndex={0}
           />
         )}
         <div className="srp-head">
@@ -332,7 +432,6 @@ export function SendReviewPanel({
                 <button
                   className="btn btn-sm btn-danger"
                   onClick={() => {
-                    setForceConfirmed(true)
                     setSecretFindings(null)
                     void submitReview(true)
                   }}
@@ -392,7 +491,11 @@ export function SendReviewPanel({
               placeholder="Add an overall note for the agent that applies to the whole review…"
               rows={3}
               ariaLabel="Overall review comment"
-              onSubmitShortcut={handleSend}
+              onSubmitShortcut={() => {
+                if (!submittingRef.current && !sending && verdict) {
+                  void handleSend()
+                }
+              }}
             />
             {aiDraftError && <div className="ai-run-error" role="alert">{aiDraftError}</div>}
           </div>
@@ -441,14 +544,12 @@ export function SendReviewPanel({
           role="separator"
           aria-orientation="horizontal"
           aria-label="Resize submit panel"
-          tabIndex={0}
         />
         <div
           className="srp-resize-handle-corner"
           onPointerDown={startCornerResize}
           role="separator"
           aria-label="Resize submit panel width and height"
-          tabIndex={0}
         />
       </div>
       <ConfirmDialog
@@ -461,13 +562,13 @@ export function SendReviewPanel({
         busy={sending}
         error={submissionError}
         onConfirm={async () => {
-          setForceConfirmed(true)
-          const result = await submitReview(true)
+          setUnviewedConfirmed(true)
+          const result = await submitReview(false)
           if (result !== 'error') setUnviewedConfirmOpen(false)
         }}
         onCancel={() => {
           setUnviewedConfirmOpen(false)
-          setForceConfirmed(false)
+          setUnviewedConfirmed(false)
           setSubmissionError(null)
         }}
       />
@@ -481,12 +582,24 @@ function SendReviewItem({
   onDelete,
 }: {
   comment: ReviewComment
-  onEdit: (id: string, body: string) => void
-  onDelete: (id: string) => void
+  onEdit: (id: string, body: string) => void | Promise<unknown>
+  onDelete: (id: string) => void | Promise<unknown>
 }) {
   const [editing, setEditing] = useState(false)
   const [draft, setDraft] = useState(comment.body)
+  const [saving, setSaving] = useState(false)
+  const [deleting, setDeleting] = useState(false)
+  const [editError, setEditError] = useState<string | null>(null)
+  const [deleteError, setDeleteError] = useState<string | null>(null)
+  const savingRef = useRef(false)
+  const deletingRef = useRef(false)
   const ref = useRef<HTMLTextAreaElement>(null)
+
+  useEffect(() => {
+    if (!editing) {
+      setDraft(comment.body)
+    }
+  }, [comment.body, editing])
 
   useEffect(() => {
     if (editing) {
@@ -502,10 +615,41 @@ function SendReviewItem({
         : `:${comment.lineNumber}`
       : ' · file'
 
-  const save = () => {
+  const save = async () => {
+    if (savingRef.current) return
     const trimmed = draft.trim()
-    if (trimmed && trimmed !== comment.body) onEdit(comment.id, trimmed)
-    setEditing(false)
+    if (!trimmed || trimmed === comment.body) {
+      setEditError(null)
+      setEditing(false)
+      return
+    }
+    savingRef.current = true
+    setSaving(true)
+    setEditError(null)
+    try {
+      await onEdit(comment.id, trimmed)
+      setEditing(false)
+    } catch (err) {
+      setEditError(err instanceof Error ? err.message : 'Could not save comment.')
+    } finally {
+      savingRef.current = false
+      setSaving(false)
+    }
+  }
+
+  const handleDelete = async () => {
+    if (deletingRef.current || savingRef.current) return
+    deletingRef.current = true
+    setDeleting(true)
+    setDeleteError(null)
+    try {
+      await onDelete(comment.id)
+    } catch (err) {
+      setDeleteError(err instanceof Error ? err.message : 'Could not delete comment.')
+    } finally {
+      deletingRef.current = false
+      setDeleting(false)
+    }
   }
 
   return (
@@ -519,28 +663,45 @@ function SendReviewItem({
         <span className="srp-item-actions">
           {editing ? (
             <>
-              <button className="srp-icon-btn" onClick={save} title="Save edit">
+              <button
+                className="srp-icon-btn"
+                onClick={() => void save()}
+                disabled={saving}
+                title="Save edit"
+              >
                 <Check size={13} aria-hidden="true" />
               </button>
               <button
                 className="srp-icon-btn"
                 onClick={() => {
                   setDraft(comment.body)
+                  setEditError(null)
                   setEditing(false)
                 }}
+                disabled={saving}
                 title="Cancel edit"
               >
                 <X size={13} aria-hidden="true" />
               </button>
             </>
           ) : (
-            <button className="srp-icon-btn" onClick={() => setEditing(true)} title="Edit comment">
+            <button
+              className="srp-icon-btn"
+              onClick={() => {
+                setDraft(comment.body)
+                setEditError(null)
+                setEditing(true)
+              }}
+              disabled={deleting}
+              title="Edit comment"
+            >
               <Pencil size={13} aria-hidden="true" />
             </button>
           )}
           <button
             className="srp-icon-btn srp-icon-btn-danger"
-            onClick={() => onDelete(comment.id)}
+            onClick={() => void handleDelete()}
+            disabled={saving || deleting}
             title="Remove from review"
           >
             <Trash2 size={13} aria-hidden="true" />
@@ -553,25 +714,42 @@ function SendReviewItem({
       )}
 
       {editing ? (
-        <textarea
-          ref={ref}
-          className="srp-item-edit"
-          value={draft}
-          rows={2}
-          onChange={(e) => setDraft(e.target.value)}
-          onKeyDown={(e) => {
-            if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) {
-              e.preventDefault()
-              save()
-            } else if (e.key === 'Escape') {
-              e.preventDefault()
-              setDraft(comment.body)
-              setEditing(false)
-            }
-          }}
-        />
+        <>
+          <textarea
+            ref={ref}
+            className="srp-item-edit"
+            value={draft}
+            rows={2}
+            disabled={saving}
+            onChange={(e) => setDraft(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) {
+                e.preventDefault()
+                void save()
+              } else if (e.key === 'Escape') {
+                if (savingRef.current) return
+                e.preventDefault()
+                e.stopPropagation()
+                e.nativeEvent.stopImmediatePropagation?.()
+                setDraft(comment.body)
+                setEditError(null)
+                setEditing(false)
+              }
+            }}
+          />
+          {editError && (
+            <p className="srp-item-error" role="alert">
+              {editError}
+            </p>
+          )}
+        </>
       ) : (
         <p className="srp-item-body">{comment.body}</p>
+      )}
+      {deleteError && (
+        <p className="srp-item-error" role="alert">
+          {deleteError}
+        </p>
       )}
     </li>
   )

@@ -220,6 +220,29 @@ describe("findFileAccessTuiBinary", () => {
     expect(mockExecFileSync).not.toHaveBeenCalled();
   });
 
+  it("finds dist/native bundled binary from a source-layout caller (src/lib) after target/debug", async () => {
+    stubRuntimeReport("2.36");
+    setPlatform("linux");
+    const bundled = bundledPath(
+      `tui-${["linux", process.arch, "gnu"].join("-")}`,
+    );
+    existing.add(DEBUG);
+    existing.add(bundled);
+    mockExecFileAsync.mockImplementation(async (candidate: string) =>
+      candidate === bundled
+        ? { stdout: SUPPORTING_STDOUT, stderr: "" }
+        : { stdout: UNSUPPORTED_STDOUT, stderr: "" },
+    );
+
+    const { findFileAccessTuiBinary } = await import(
+      "../lib/find-tui-binary.js"
+    );
+    await expect(findFileAccessTuiBinary(CALLER_SRC_URL)).resolves.toBe(
+      bundled,
+    );
+    expect(mockExecFileSync).not.toHaveBeenCalled();
+  });
+
   it("returns null with no local candidates and never consults PATH — even when which/where would yield a malicious consumer path", async () => {
     const malicious = resolve(ROOT, "..", "consumer-pwn", `diffing-tui${EXT}`);
     mockExecFileSync.mockReturnValue(malicious);

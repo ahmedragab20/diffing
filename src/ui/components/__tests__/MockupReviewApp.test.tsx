@@ -88,6 +88,7 @@ vi.mock("../../utils", () => ({
 vi.mock("../../utils/uiState", () => ({
   getUiStateItem: () => null,
   setUiStateItem: () => {},
+  registerUiStateBeforeFlush: () => () => {},
 }));
 
 vi.mock("../../hooks/useSettings", () => ({

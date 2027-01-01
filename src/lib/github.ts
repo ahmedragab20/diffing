@@ -8,13 +8,114 @@ import type {
   PrMergeable,
   PrState,
 } from "./pr-session.js";
+import { quoteGitPath } from "./git-path.js";
 import type { ReviewComment } from "./types.js";
 
 export { classifyPrComments } from "./pr-comments.js";
 
 const execFileAsync = promisify(execFile);
 const GH_REQUEST_TIMEOUT_MS = 45_000;
+const GH_FILES_DIFF_TIMEOUT_MS = 120_000;
 const GH_MAX_OUTPUT_BYTES = 20 * 1024 * 1024;
+
+/** Format GitHub API `errors` arrays containing either strings or `{ message }` objects. */
+export function formatGithubErrors(errors: unknown): string | undefined {
+  if (!Array.isArray(errors)) return undefined;
+  const parts = errors
+    .map((item) => {
+      if (typeof item === "string") return item.trim();
+      if (
+        item &&
+        typeof item === "object" &&
+        typeof (item as { message?: unknown }).message === "string"
+      ) {
+        return (item as { message: string }).message.trim();
+      }
+      return "";
+    })
+    .filter(Boolean);
+  return parts.length > 0 ? parts.join("; ") : undefined;
+}
+
+/** True when a submit failure leaves it unknown whether GitHub persisted the review. */
+export function isAmbiguousSubmitError(error: unknown): boolean {
+  if (!error) return false;
+  const e = error as {
+    name?: string;
+    code?: string | number;
+    message?: string;
+    stderr?: string;
+  };
+  const name = typeof e.name === "string" ? e.name : "";
+  if (name === "AbortError" || name === "TimeoutError") return true;
+  const code = typeof e.code === "string" ? e.code : "";
+  if (
+    code === "ECONNRESET" ||
+    code === "EPIPE" ||
+    code === "ETIMEDOUT" ||
+    code === "UND_ERR_SOCKET"
+  ) {
+    return true;
+  }
+  const text = `${e.message ?? ""} ${e.stderr ?? ""}`;
+  return /timed?\s*out|ECONNRESET|EPIPE|ETIMEDOUT|AbortError|TimeoutError|socket hang up|terminated by SIGTERM/i.test(
+    text,
+  );
+}
+
+function isRetryableGithubError(error: unknown): {
+  retryable: boolean;
+  delayMs?: number;
+} {
+  if (!error) return { retryable: false };
+  const e = error as {
+    status?: number;
+    message?: string;
+    stderr?: string;
+    stdout?: string;
+    headers?: { get?: (name: string) => string | null };
+  };
+  const status = typeof e.status === "number" ? e.status : undefined;
+  const text = `${e.message ?? ""}\n${e.stderr ?? ""}\n${e.stdout ?? ""}`;
+  const isTransient =
+    status === 429 ||
+    status === 502 ||
+    status === 503 ||
+    status === 504 ||
+    /\bHTTP\s+(?:429|502|503|504)\b/i.test(text) ||
+    /secondary rate limit/i.test(text);
+  if (!isTransient) return { retryable: false };
+
+  const retryAfterHeader = e.headers?.get?.("retry-after") ?? undefined;
+  const retryAfterMatch = /retry-after\s*[:=]\s*(\d+)/i.exec(text);
+  const rawSeconds = retryAfterHeader ?? retryAfterMatch?.[1];
+  if (rawSeconds != null) {
+    const parsed = Number(rawSeconds);
+    if (Number.isFinite(parsed) && parsed >= 0) {
+      return { retryable: true, delayMs: Math.min(5_000, parsed * 1_000) };
+    }
+  }
+  return { retryable: true };
+}
+
+/** Bounded retry (up to 2 retries) on transient 429/502/503/504 errors for idempotent GETs. */
+export async function withGithubRetry<T>(
+  fn: () => Promise<T>,
+  maxRetries = 2,
+): Promise<T> {
+  let attempt = 0;
+  for (;;) {
+    try {
+      return await fn();
+    } catch (error) {
+      const check = isRetryableGithubError(error);
+      if (!check.retryable || attempt >= maxRetries) throw error;
+      const delayMs = check.delayMs ?? Math.min(5_000, 250 * 2 ** attempt);
+      attempt += 1;
+      await new Promise((resolve) => setTimeout(resolve, delayMs));
+    }
+  }
+}
 
 /**
  * Parse `gh api --paginate` output. Without `--slurp`, each page is a separate
@@ -155,10 +256,11 @@ export interface GhCliInfo {
  * Probe the `gh` CLI: is it on `$PATH`, and is the user authenticated?
  * Never throws — returns a permissive `available: false` on any failure.
  */
-export async function detectGhCli(): Promise<GhCliInfo> {
+export async function detectGhCli(host?: string): Promise<GhCliInfo> {
   try {
     const { stdout } = await execFileAsync("gh", ["--version"], {
       encoding: "utf-8",
+      timeout: GH_REQUEST_TIMEOUT_MS,
     });
     const version = stdout.split("\n")[0]?.trim() || undefined;
     try {
@@ -167,8 +269,12 @@ export async function detectGhCli(): Promise<GhCliInfo> {
       // builds) emit it on stderr, newer ones on stdout. We don't care — we
       // search both, so the regex works regardless of where gh decided to
       // put the line.
-      const result = await execFileAsync("gh", ["auth", "status"], {
+      const authArgs = isGithubDotCom(host)
+        ? ["auth", "status"]
+        : ["auth", "status", "--hostname", host!];
+      const result = await execFileAsync("gh", authArgs, {
         encoding: "utf-8",
+        timeout: GH_REQUEST_TIMEOUT_MS,
       });
       const combined = `${result.stdout ?? ""}\n${result.stderr ?? ""}`;
       const userMatch = parseGhAuthStatusUser(combined);
@@ -238,10 +344,18 @@ export interface PrMetadata {
   diff: string;
   existingComments: PrExistingComment[];
   existingReviews: PrExistingReview[];
+  existingReviewsFetchFailed?: boolean;
+  existingCommentsFetchFailed?: boolean;
+  threadStateUnavailable?: boolean;
+  warnings?: string[];
   /** Merge-base of baseSha...headSha; used for old-file expansion. */
   mergeBaseSha?: string;
   /** Files-API completeness when the unified diff was synthesized. */
-  diffCompleteness?: { listedFiles: number; omittedPatches: number };
+  diffCompleteness?: {
+    listedFiles: number;
+    omittedPatches: number;
+    truncatedFiles?: number;
+  };
   body?: string;
   state?: PrState;
   isDraft?: boolean;
@@ -285,7 +399,7 @@ export interface DetectedRepo {
 
 /** True when the host is github.com (or unspecified, which we treat the same). */
 export function isGithubDotCom(host?: string | null): boolean {
-  return !host || host === "github.com";
+  return !host || host.toLowerCase() === "github.com";
 }
 
 /**
@@ -314,6 +428,13 @@ export function githubApiBase(host?: string): string {
   if (isGithubDotCom(host)) return "https://api.github.com";
   const withScheme = host!.includes("://") ? host! : `https://${host}`;
   return `${withScheme.replace(/\/$/, "")}/api/v3`;
+}
+
+/** GraphQL endpoint for token-based fetch (GHES uses `/api/graphql`). */
+export function githubGraphqlUrl(host?: string): string {
+  if (isGithubDotCom(host)) return "https://api.github.com/graphql";
+  const withScheme = host!.includes("://") ? host! : `https://${host}`;
+  return `${withScheme.replace(/\/$/, "")}/api/graphql`;
 }
 
 /** Build a ResolvedPr from a persisted PR session (host optional for legacy JSON). */
@@ -360,20 +481,22 @@ export async function fetchPrFileContentViaGh(
     .join("/");
   const endpoint = `repos/${encodeURIComponent(resolved.owner)}/${encodeURIComponent(resolved.repo)}/contents/${encodedPath}?ref=${encodeURIComponent(sha)}`;
   try {
-    const { stdout } = await execFileAsync(
-      "gh",
-      [
-        "api",
-        ...ghHostnameArgs(resolved),
-        endpoint,
-        "-H",
-        "Accept: application/vnd.github.raw+json",
-      ],
-      {
-        encoding: "buffer",
-        maxBuffer: GH_MAX_OUTPUT_BYTES,
-        timeout: GH_REQUEST_TIMEOUT_MS,
-      },
+    const { stdout } = await withGithubRetry(() =>
+      execFileAsync(
+        "gh",
+        [
+          "api",
+          ...ghHostnameArgs(resolved),
+          endpoint,
+          "-H",
+          "Accept: application/vnd.github.raw+json",
+        ],
+        {
+          encoding: "buffer",
+          maxBuffer: GH_MAX_OUTPUT_BYTES,
+          timeout: GH_REQUEST_TIMEOUT_MS,
+        },
+      ),
     );
     return Buffer.isBuffer(stdout) ? stdout : Buffer.from(stdout);
   } catch (error) {
@@ -484,7 +607,7 @@ export async function detectCwdRepo(): Promise<DetectedRepo | null> {
     const { stdout } = await execFileAsync(
       "git",
       ["remote", "get-url", "origin"],
-      { encoding: "utf-8" },
+      { encoding: "utf-8", timeout: GH_REQUEST_TIMEOUT_MS },
     );
     const parsed = parseGitRemoteUrl(stdout.trim());
     if (parsed) return parsed;
@@ -498,7 +621,7 @@ export async function detectCwdRepo(): Promise<DetectedRepo | null> {
     const { stdout } = await execFileAsync(
       "gh",
       ["repo", "view", "--json", "nameWithOwner,url"],
-      { encoding: "utf-8" },
+      { encoding: "utf-8", timeout: GH_REQUEST_TIMEOUT_MS },
     );
     const data = JSON.parse(stdout) as { nameWithOwner?: string; url?: string };
     if (data.url) {
@@ -536,13 +659,11 @@ export function isPrDiffTooLargeError(err: unknown): boolean {
 
 /**
  * Build one `diff --git …` block from a GitHub "List pull request files"
- * item. The envelope matches what `lib/git.ts` synthesizes for new files
- * and what the codebase's diff parsers expect (`diff --git a/<p> b/<p>`):
- * no quoting — `git.ts` and the parsers rely on the raw unquoted form.
- * Binary / per-file-oversized entries (`patch == null`) become a
- * `Binary files … differ` stub so the file still appears in the overview.
+ * item. Uses `quoteGitPath` so paths with spaces, quotes, or `" b/"` parse
+ * cleanly. Pure renames (`status === "renamed"`, `patch == null`, `changes === 0`)
+ * emit similarity + rename headers instead of a binary stub.
  */
-function assembleFileDiffBlock(file: any): string | null {
+export function assembleFileDiffBlock(file: any): string | null {
   if (!file || typeof file.filename !== "string") return null;
   const status = String(file.status ?? "modified");
   const filename = file.filename;
@@ -551,27 +672,40 @@ function assembleFileDiffBlock(file: any): string | null {
       ? file.previous_filename
       : filename;
   const patch = typeof file.patch === "string" ? file.patch : null;
-  const lines: string[] = [`diff --git a/${prev} b/${filename}`];
-  if (status === "added") lines.push("new file mode 100644");
-  else if (status === "removed") lines.push("deleted file mode 100644");
+  const oldHeader = quoteGitPath(`a/${prev}`);
+  const newHeader = quoteGitPath(`b/${filename}`);
+  const isPureRename =
+    status === "renamed" && patch === null && Number(file.changes ?? 0) === 0;
+  const lines: string[] = [`diff --git ${oldHeader} ${newHeader}`];
+  if (status === "added") {
+    lines.push("new file mode 100644");
+  } else if (status === "removed") {
+    lines.push("deleted file mode 100644");
+  } else if (status === "renamed") {
+    if (isPureRename) lines.push("similarity index 100%");
+    lines.push(`rename from ${quoteGitPath(prev)}`);
+    lines.push(`rename to ${quoteGitPath(filename)}`);
+  }
   if (patch === null) {
-    if (status === "added") {
-      lines.push(`Binary files /dev/null and b/${filename} differ`);
-    } else if (status === "removed") {
-      lines.push(`Binary files a/${filename} and /dev/null differ`);
-    } else {
-      lines.push(`Binary files a/${prev} and b/${filename} differ`);
+    if (!isPureRename) {
+      if (status === "added") {
+        lines.push(`Binary files /dev/null and ${newHeader} differ`);
+      } else if (status === "removed") {
+        lines.push(`Binary files ${oldHeader} and /dev/null differ`);
+      } else {
+        lines.push(`Binary files ${oldHeader} and ${newHeader} differ`);
+      }
     }
   } else {
     if (status === "added") {
       lines.push("--- /dev/null");
-      lines.push(`+++ b/${filename}`);
+      lines.push(`+++ ${newHeader}`);
     } else if (status === "removed") {
-      lines.push(`--- a/${filename}`);
+      lines.push(`--- ${oldHeader}`);
       lines.push("+++ /dev/null");
     } else {
-      lines.push(`--- a/${prev}`);
-      lines.push(`+++ b/${filename}`);
+      lines.push(`--- ${oldHeader}`);
+      lines.push(`+++ ${newHeader}`);
     }
     lines.push(patch);
   }
@@ -595,11 +729,17 @@ export async function fetchPrDiffViaFilesApi(resolved: ResolvedPr): Promise<{
   const endpoint = `repos/${resolved.owner}/${resolved.repo}/pulls/${resolved.pullNumber}/files?per_page=100`;
   let files: any[];
   try {
-    const { stdout } = await execFileAsync(
-      "gh",
-      ["api", ...ghHostnameArgs(resolved), endpoint, "--paginate", "--slurp"],
-      // 100 MB: a 30k-file PR's per-file metadata can dwarf `gh pr diff`.
-      { encoding: "utf-8", maxBuffer: 100 * 1024 * 1024 },
+    const { stdout } = await withGithubRetry(() =>
+      execFileAsync(
+        "gh",
+        ["api", ...ghHostnameArgs(resolved), endpoint, "--paginate", "--slurp"],
+        // 100 MB: a 30k-file PR's per-file metadata can dwarf `gh pr diff`.
+        {
+          encoding: "utf-8",
+          maxBuffer: 100 * 1024 * 1024,
+          timeout: GH_FILES_DIFF_TIMEOUT_MS,
+        },
+      ),
     );
     files = parseGhPaginatedJson(stdout);
   } catch (err: any) {
@@ -609,10 +749,16 @@ export async function fetchPrDiffViaFilesApi(resolved: ResolvedPr): Promise<{
   const blocks: string[] = [];
   let omittedPatches = 0;
   for (const file of files) {
+    const isPureRename =
+      file &&
+      String(file.status ?? "") === "renamed" &&
+      typeof file.patch !== "string" &&
+      Number(file.changes ?? 0) === 0;
     if (
       file &&
       typeof file.filename === "string" &&
-      typeof file.patch !== "string"
+      typeof file.patch !== "string" &&
+      !isPureRename
     ) {
       omittedPatches += 1;
     }
@@ -637,24 +783,16 @@ export async function fetchPrMetadataViaGh(
   // `gh pr diff <ref> -R [HOST/]OWNER/REPO` for the unified diff.
   // `gh api --hostname HOST ...` for the existing comments (paginated).
   const args = ["-R", ghRepoSelector(resolved)];
+  const warnings: string[] = [];
 
-  let metaJson: any;
-  try {
-    const { stdout } = await execFileAsync(
-      "gh",
-      [
-        "pr",
-        "view",
-        String(resolved.pullNumber),
-        ...args,
-        "--json",
-        "number,title,url,author,baseRefOid,headRefOid,baseRefName,headRefName,additions,deletions,changedFiles,headRepositoryOwner,headRepository",
-      ],
-      { encoding: "utf-8", maxBuffer: 20 * 1024 * 1024 },
-    );
-    metaJson = JSON.parse(stdout);
+  const fetchMetaAndDiff = async (): Promise<{
+    metaJson: any;
+    diff: string;
+    diffCompleteness: PrMetadata["diffCompleteness"];
+  }> => {
+    let metaJson: any;
     try {
-      const extra = await execFileAsync(
+      const { stdout } = await execFileAsync(
         "gh",
         [
           "pr",
@@ -662,46 +800,106 @@ export async function fetchPrMetadataViaGh(
           String(resolved.pullNumber),
           ...args,
           "--json",
-          "body,state,isDraft,createdAt,mergeable,mergeStateStatus,maintainerCanModify",
+          "number,title,url,author,baseRefOid,headRefOid,baseRefName,headRefName,additions,deletions,changedFiles,headRepositoryOwner,headRepository",
         ],
-        { encoding: "utf-8", maxBuffer: 5 * 1024 * 1024 },
+        {
+          encoding: "utf-8",
+          maxBuffer: 20 * 1024 * 1024,
+          timeout: GH_REQUEST_TIMEOUT_MS,
+        },
       );
-      Object.assign(metaJson, JSON.parse(extra.stdout));
-    } catch {
-      // Older gh builds omit some fields; description/mergeability stay optional.
-    }
-  } catch (err: any) {
-    const stderr = err?.stderr || err?.message || "unknown error";
-    throw new Error(`gh pr view failed: ${stderr.trim()}`);
-  }
-
-  let diff = "";
-  let diffCompleteness: PrMetadata["diffCompleteness"];
-  try {
-    const { stdout } = await execFileAsync(
-      "gh",
-      ["pr", "diff", String(resolved.pullNumber), ...args],
-      { encoding: "utf-8", maxBuffer: 50 * 1024 * 1024 },
-    );
-    diff = stdout;
-  } catch (err: any) {
-    if (isPrDiffTooLargeError(err)) {
-      // GitHub refuses the unified-diff endpoint above ~300 files or ~20,000
-      // lines (HTTP 406 / `PullRequest.diff too large` or `too_large`). Fall
-      // back to paginating the "List pull request files" API and synthesizing
-      // the diff per file using the same envelope `lib/git.ts` emits. Only
-      // this signature triggers the fallback; every other failure re-throws
-      // to keep fail-hard intact.
-      const synthesized = await fetchPrDiffViaFilesApi(resolved);
-      diff = synthesized.diff;
-      diffCompleteness = {
-        listedFiles: synthesized.listedFiles,
-        omittedPatches: synthesized.omittedPatches,
-      };
-    } else {
+      metaJson = JSON.parse(stdout);
+      try {
+        const extra = await execFileAsync(
+          "gh",
+          [
+            "pr",
+            "view",
+            String(resolved.pullNumber),
+            ...args,
+            "--json",
+            "body,state,isDraft,createdAt,mergeable,mergeStateStatus,maintainerCanModify",
+          ],
+          {
+            encoding: "utf-8",
+            maxBuffer: 5 * 1024 * 1024,
+            timeout: GH_REQUEST_TIMEOUT_MS,
+          },
+        );
+        Object.assign(metaJson, JSON.parse(extra.stdout));
+      } catch {
+        // Older gh builds omit some fields; description/mergeability stay optional.
+      }
+    } catch (err: any) {
       const stderr = err?.stderr || err?.message || "unknown error";
-      throw new Error(`gh pr diff failed: ${stderr.trim()}`);
+      throw new Error(`gh pr view failed: ${stderr.trim()}`);
     }
+
+    let diff = "";
+    let diffCompleteness: PrMetadata["diffCompleteness"];
+    try {
+      const { stdout } = await execFileAsync(
+        "gh",
+        ["pr", "diff", String(resolved.pullNumber), ...args],
+        {
+          encoding: "utf-8",
+          maxBuffer: 50 * 1024 * 1024,
+          timeout: GH_REQUEST_TIMEOUT_MS,
+        },
+      );
+      diff = stdout;
+    } catch (err: any) {
+      if (isPrDiffTooLargeError(err)) {
+        const synthesized = await fetchPrDiffViaFilesApi(resolved);
+        diff = synthesized.diff;
+        const truncatedFiles = Math.max(
+          0,
+          Number(metaJson.changedFiles ?? 0) - synthesized.listedFiles,
+        );
+        diffCompleteness = {
+          listedFiles: synthesized.listedFiles,
+          omittedPatches: synthesized.omittedPatches,
+          ...(truncatedFiles > 0 ? { truncatedFiles } : {}),
+        };
+      } else {
+        const stderr = err?.stderr || err?.message || "unknown error";
+        throw new Error(`gh pr diff failed: ${stderr.trim()}`);
+      }
+    }
+    return { metaJson, diff, diffCompleteness };
+  };
+
+  let { metaJson, diff, diffCompleteness } = await fetchMetaAndDiff();
+  try {
+    const check = await execFileAsync(
+      "gh",
+      [
+        "pr",
+        "view",
+        String(resolved.pullNumber),
+        ...args,
+        "--json",
+        "headRefOid",
+      ],
+      {
+        encoding: "utf-8",
+        maxBuffer: 1 * 1024 * 1024,
+        timeout: GH_REQUEST_TIMEOUT_MS,
+      },
+    );
+    const verified = JSON.parse(check.stdout) as { headRefOid?: string };
+    if (
+      typeof verified.headRefOid === "string" &&
+      verified.headRefOid &&
+      verified.headRefOid !== metaJson.headRefOid
+    ) {
+      warnings.push(
+        `PR head moved from ${String(metaJson.headRefOid).slice(0, 7)} to ${verified.headRefOid.slice(0, 7)} during fetch; retried once.`,
+      );
+      ;({ metaJson, diff, diffCompleteness } = await fetchMetaAndDiff());
+    }
+  } catch {
+    // Non-fatal: keep the fetched snapshot when head re-verification fails transiently.
   }
 
   // Reviews / comments / submit always target the *base* repository (where
@@ -712,22 +910,38 @@ export async function fetchPrMetadataViaGh(
     : null;
 
   // Existing review events and their line-comment threads.
-  // Failures here must not wipe last-known-good data on refresh/sync; initial
-  // load may still open the diff with empty discussion.
+  // Track fetch failures explicitly so `refreshPrSession` keeps last-known-good
+  // cached data while initial `buildPrSession` still opens with empty arrays.
   let existingReviews: PrExistingReview[] = [];
+  let existingReviewsFetchFailed = false;
   try {
     existingReviews = await fetchExistingReviewsViaGh(resolved);
-  } catch {
+  } catch (err) {
+    existingReviewsFetchFailed = true;
     existingReviews = [];
+    warnings.push(
+      `Reviews fetch failed: ${err instanceof Error ? err.message : String(err)}`,
+    );
   }
   let existingComments: PrExistingComment[] = [];
+  let existingCommentsFetchFailed = false;
+  let threadStateUnavailable = false;
   try {
-    existingComments = await fetchExistingCommentsViaGh(
+    const detailed = await fetchExistingCommentsViaGhDetailed(
       resolved,
       existingReviews,
     );
-  } catch {
+    existingComments = detailed.comments;
+    threadStateUnavailable = detailed.threadStateUnavailable;
+    if (threadStateUnavailable) {
+      warnings.push("GraphQL review thread resolution state is unavailable.");
+    }
+  } catch (err) {
+    existingCommentsFetchFailed = true;
     existingComments = [];
+    warnings.push(
+      `Comments fetch failed: ${err instanceof Error ? err.message : String(err)}`,
+    );
   }
 
   const mergeBaseSha = await fetchMergeBaseSha(
@@ -755,6 +969,10 @@ export async function fetchPrMetadataViaGh(
     diff,
     existingComments,
     existingReviews,
+    ...(existingReviewsFetchFailed ? { existingReviewsFetchFailed: true } : {}),
+    ...(existingCommentsFetchFailed ? { existingCommentsFetchFailed: true } : {}),
+    ...(threadStateUnavailable ? { threadStateUnavailable: true } : {}),
+    ...(warnings.length > 0 ? { warnings } : {}),
     mergeBaseSha,
     diffCompleteness,
     body: typeof metaJson.body === "string" ? metaJson.body : "",
@@ -807,25 +1025,25 @@ async function fetchMergeBaseSha(
 ): Promise<string | undefined> {
   if (!baseSha || !headSha) return undefined;
   try {
-    const { stdout } = await execFileAsync(
-      "gh",
-      [
-        "api",
-        ...ghHostnameArgs(resolved),
-        `repos/${resolved.owner}/${resolved.repo}/compare/${baseSha}...${headSha}`,
-      ],
-      {
-        encoding: "utf-8",
-        maxBuffer: 10 * 1024 * 1024,
-        timeout: GH_REQUEST_TIMEOUT_MS,
-      },
+    const { stdout } = await withGithubRetry(() =>
+      execFileAsync(
+        "gh",
+        [
+          "api",
+          ...ghHostnameArgs(resolved),
+          `repos/${resolved.owner}/${resolved.repo}/compare/${baseSha}...${headSha}?per_page=1`,
+          "--jq",
+          ".merge_base_commit.sha",
+        ],
+        {
+          encoding: "utf-8",
+          maxBuffer: 1 * 1024 * 1024,
+          timeout: GH_REQUEST_TIMEOUT_MS,
+        },
+      ),
     );
-    const parsed = JSON.parse(stdout) as {
-      merge_base_commit?: { sha?: string };
-    };
-    return typeof parsed.merge_base_commit?.sha === "string"
-      ? parsed.merge_base_commit.sha
-      : undefined;
+    const sha = stdout.trim();
+    return sha && sha !== "null" ? sha : undefined;
   } catch {
     return undefined;
   }
@@ -834,18 +1052,24 @@ async function fetchMergeBaseSha(
 export async function fetchExistingReviewsViaGh(
   resolved: ResolvedPr,
 ): Promise<PrExistingReview[]> {
-  const reviewsEndpoint = `repos/${resolved.owner}/${resolved.repo}/pulls/${resolved.pullNumber}/reviews`;
+  const reviewsEndpoint = `repos/${resolved.owner}/${resolved.repo}/pulls/${resolved.pullNumber}/reviews?per_page=100`;
   try {
-    const { stdout } = await execFileAsync(
-      "gh",
-      [
-        "api",
-        ...ghHostnameArgs(resolved),
-        reviewsEndpoint,
-        "--paginate",
-        "--slurp",
-      ],
-      { encoding: "utf-8", maxBuffer: 20 * 1024 * 1024 },
+    const { stdout } = await withGithubRetry(() =>
+      execFileAsync(
+        "gh",
+        [
+          "api",
+          ...ghHostnameArgs(resolved),
+          reviewsEndpoint,
+          "--paginate",
+          "--slurp",
+        ],
+        {
+          encoding: "utf-8",
+          maxBuffer: 20 * 1024 * 1024,
+          timeout: GH_REQUEST_TIMEOUT_MS,
+        },
+      ),
     );
     return parseGhPaginatedJson(stdout)
       .map((review: any): PrExistingReview | null => {
@@ -862,6 +1086,8 @@ export async function fetchExistingReviewsViaGh(
           return null;
         return {
           id: review.id,
+          nodeId:
+            typeof review.node_id === "string" ? review.node_id : undefined,
           author: review.user?.login
             ? { login: review.user.login, avatarUrl: review.user.avatar_url }
             : null,
@@ -873,7 +1099,14 @@ export async function fetchExistingReviewsViaGh(
         };
       })
       .filter((review): review is PrExistingReview => review != null)
-      .sort((a, b) => ((a.submittedAt ?? "") < (b.submittedAt ?? "") ? 1 : -1));
+      .sort((a, b) => {
+        const ta = a.submittedAt || null;
+        const tb = b.submittedAt || null;
+        if (ta === tb) return 0;
+        if (ta === null) return 1;
+        if (tb === null) return -1;
+        return ta < tb ? 1 : -1;
+      });
   } catch (error: any) {
     throw new Error(
       `Failed to fetch pull request reviews: ${String(error?.stderr || error?.message || error).trim()}`,
@@ -886,8 +1119,57 @@ export async function submitPendingReviewViaGh(
   reviewId: number,
   event: "APPROVE" | "REQUEST_CHANGES" | "COMMENT",
   body?: string,
-): Promise<{ ok: boolean; error?: string; htmlUrl?: string }> {
+  options?: { authSource?: AuthSource; token?: string },
+): Promise<{
+  ok: boolean;
+  error?: string;
+  htmlUrl?: string;
+  ambiguousOutcome?: boolean;
+}> {
   const endpoint = `repos/${resolved.owner}/${resolved.repo}/pulls/${resolved.pullNumber}/reviews/${reviewId}/events`;
+  const payload = { event, ...(body ? { body } : {}) };
+  if (options?.authSource === "token") {
+    const token = options.token ?? readGithubToken();
+    if (!token) {
+      return { ok: false, error: "No GitHub token available to submit pending review" };
+    }
+    const url = `${githubApiBase(resolved.host)}/${endpoint}`;
+    try {
+      const res = await fetch(url, {
+        method: "POST",
+        signal: AbortSignal.timeout(GH_REQUEST_TIMEOUT_MS),
+        headers: {
+          Authorization: `Bearer ${token}`,
+          Accept: "application/vnd.github+json",
+          "X-GitHub-Api-Version": "2022-11-28",
+          "Content-Type": "application/json",
+          "User-Agent": "diffing-cli",
+        },
+        body: JSON.stringify(payload),
+      });
+      const text = await res.text().catch(() => "");
+      if (!res.ok) {
+        let parsed: any = null;
+        try {
+          parsed = text ? JSON.parse(text) : null;
+        } catch {
+          // ignore
+        }
+        const detail = [parsed?.message, formatGithubErrors(parsed?.errors)]
+          .filter(Boolean)
+          .join(": ");
+        return { ok: false, error: detail || `HTTP ${res.status}: ${text.slice(0, 500)}` };
+      }
+      const result = (text ? JSON.parse(text) : {}) as { html_url?: string };
+      return { ok: true, htmlUrl: result.html_url };
+    } catch (error: any) {
+      return {
+        ok: false,
+        error: error?.message || "Network error",
+        ...(isAmbiguousSubmitError(error) ? { ambiguousOutcome: true } : {}),
+      };
+    }
+  }
   try {
     const { stdout } = await execWithInput(
       "gh",
@@ -902,14 +1184,15 @@ export async function submitPendingReviewViaGh(
         "--input",
         "-",
       ],
-      JSON.stringify({ event, ...(body ? { body } : {}) }),
+      JSON.stringify(payload),
     );
     const result = JSON.parse(stdout) as { html_url?: string };
     return { ok: true, htmlUrl: result.html_url };
   } catch (error: any) {
     return {
       ok: false,
-      error: String(error?.stderr || error?.message || error).trim(),
+      error: githubCommandError(error, "Failed to submit pending review"),
+      ...(isAmbiguousSubmitError(error) ? { ambiguousOutcome: true } : {}),
     };
   }
 }
@@ -931,7 +1214,7 @@ export async function deletePendingReviewViaGh(
         "-H",
         "Accept: application/vnd.github+json",
       ],
-      { encoding: "utf-8" },
+      { encoding: "utf-8", timeout: GH_REQUEST_TIMEOUT_MS },
     );
     return { ok: true };
   } catch (error: any) {
@@ -942,10 +1225,10 @@ export async function deletePendingReviewViaGh(
   }
 }
 
-export async function fetchExistingCommentsViaGh(
+export async function fetchExistingCommentsViaGhDetailed(
   resolved: ResolvedPr,
   existingReviews?: PrExistingReview[],
-): Promise<PrExistingComment[]> {
+): Promise<{ comments: PrExistingComment[]; threadStateUnavailable: boolean }> {
   const endpoint = `repos/${resolved.owner}/${resolved.repo}/pulls/${resolved.pullNumber}/comments`;
   const recentReviews =
     existingReviews ?? (await fetchExistingReviewsViaGh(resolved));
@@ -955,16 +1238,22 @@ export async function fetchExistingCommentsViaGh(
   // Comments: paginate through.
   let commentsRaw: any[] = [];
   try {
-    const { stdout } = await execFileAsync(
-      "gh",
-      [
-        "api",
-        ...ghHostnameArgs(resolved),
-        `${endpoint}?per_page=100`,
-        "--paginate",
-        "--slurp",
-      ],
-      { encoding: "utf-8", maxBuffer: 20 * 1024 * 1024 },
+    const { stdout } = await withGithubRetry(() =>
+      execFileAsync(
+        "gh",
+        [
+          "api",
+          ...ghHostnameArgs(resolved),
+          `${endpoint}?per_page=100`,
+          "--paginate",
+          "--slurp",
+        ],
+        {
+          encoding: "utf-8",
+          maxBuffer: 20 * 1024 * 1024,
+          timeout: GH_REQUEST_TIMEOUT_MS,
+        },
+      ),
     );
     commentsRaw = parseGhPaginatedJson(stdout);
   } catch (error: any) {
@@ -973,25 +1262,53 @@ export async function fetchExistingCommentsViaGh(
     );
   }
 
-  const threadByCommentId = await fetchReviewThreadStateViaGh(resolved);
+  const { byCommentId: threadByCommentId, unavailable: threadStateUnavailable } =
+    await fetchReviewThreadStateViaGh(resolved);
 
-  // Each top-level review comment is a single "comment". Replies come back as
-  // separate items on the same endpoint with `in_reply_to_id` set. We group
-  // them: top-levels keep their own shape, replies nest into `replies`.
+  // Group comments into threads: walk `in_reply_to_id` chains all the way to
+  // the root ancestor (with cycle protection) and promote orphaned replies
+  // whose parent was deleted so no surviving comment is dropped.
   const byId = new Map<number, any>();
   for (const c of commentsRaw) byId.set(c.id, c);
-  const replyByParent = new Map<number, any[]>();
+
+  const findRootId = (comment: any): number | null => {
+    if (typeof comment.in_reply_to_id !== "number") return null;
+    const chain: number[] = [comment.id];
+    const indexById = new Map<number, number>([[comment.id, 0]]);
+    let parentId: unknown = comment.in_reply_to_id;
+    let lastValidParent: number | null = null;
+    while (typeof parentId === "number") {
+      const cycleStart = indexById.get(parentId);
+      if (cycleStart !== undefined) {
+        const cycle = chain.slice(cycleStart);
+        const canonical = Math.min(...cycle);
+        return canonical === comment.id ? null : canonical;
+      }
+      const parent = byId.get(parentId);
+      if (!parent) return lastValidParent;
+      lastValidParent = parent.id;
+      indexById.set(parent.id, chain.length);
+      chain.push(parent.id);
+      parentId = parent.in_reply_to_id;
+    }
+    return lastValidParent;
+  };
+
+  const replyByRoot = new Map<number, any[]>();
+  const topRaws: any[] = [];
   for (const c of commentsRaw) {
-    if (c.in_reply_to_id && byId.has(c.in_reply_to_id)) {
-      const list = replyByParent.get(c.in_reply_to_id) ?? [];
+    const rootId = findRootId(c);
+    if (rootId === null) {
+      topRaws.push(c);
+    } else {
+      const list = replyByRoot.get(rootId) ?? [];
       list.push(c);
-      replyByParent.set(c.in_reply_to_id, list);
+      replyByRoot.set(rootId, list);
     }
   }
 
   const tops: PrExistingComment[] = [];
-  for (const c of commentsRaw) {
-    if (c.in_reply_to_id) continue;
+  for (const c of topRaws) {
     const state = c.pull_request_review_id
       ? (reviewStateById.get(c.pull_request_review_id) ?? null)
       : null;
@@ -1005,6 +1322,11 @@ export async function fetchExistingCommentsViaGh(
       path: c.path,
       line: typeof c.line === "number" ? c.line : null,
       startLine: typeof c.start_line === "number" ? c.start_line : null,
+      originalLine: typeof c.original_line === "number" ? c.original_line : null,
+      originalStartLine:
+        typeof c.original_start_line === "number"
+          ? c.original_start_line
+          : null,
       side: c.side === "LEFT" || c.side === "RIGHT" ? c.side : null,
       startSide:
         c.start_side === "LEFT" || c.start_side === "RIGHT"
@@ -1013,7 +1335,7 @@ export async function fetchExistingCommentsViaGh(
       createdAt: c.created_at,
       updatedAt: c.updated_at,
       state: state as PrExistingComment["state"],
-      replies: (replyByParent.get(c.id) ?? []).map((r) => ({
+      replies: (replyByRoot.get(c.id) ?? []).map((r) => ({
         id: r.id,
         author: r.user
           ? { login: r.user.login, avatarUrl: r.user.avatar_url }
@@ -1023,10 +1345,11 @@ export async function fetchExistingCommentsViaGh(
         updatedAt: r.updated_at,
         viewerDidAuthor: threadByCommentId.get(r.id)?.viewerDidAuthor,
       })),
-      // Outdated when the current line is gone but an original anchor remains,
-      // or when GitHub's deprecated `position` is explicitly null with history.
+      // Outdated when GraphQL says so, when the current line is gone but an
+      // original anchor remains, or when GitHub's deprecated `position` is null.
       isOutdated: Boolean(
-        (c.line == null && c.original_line != null) ||
+        thread?.isOutdated ||
+          (c.line == null && c.original_line != null) ||
           (c.position === null && c.original_position != null),
       ),
       threadId: thread?.id,
@@ -1042,12 +1365,24 @@ export async function fetchExistingCommentsViaGh(
     if (a.path !== b.path) return a.path.localeCompare(b.path);
     return (a.line ?? 0) - (b.line ?? 0);
   });
-  return tops;
+  return { comments: tops, threadStateUnavailable };
+}
+
+export async function fetchExistingCommentsViaGh(
+  resolved: ResolvedPr,
+  existingReviews?: PrExistingReview[],
+): Promise<PrExistingComment[]> {
+  const { comments } = await fetchExistingCommentsViaGhDetailed(
+    resolved,
+    existingReviews,
+  );
+  return comments;
 }
 
 interface GhReviewThreadState {
   id: string;
   isResolved: boolean;
+  isOutdated: boolean;
   viewerCanResolve: boolean;
   viewerCanUnresolve: boolean;
   viewerDidAuthor?: boolean;
@@ -1056,7 +1391,10 @@ interface GhReviewThreadState {
 /** Fetch thread-only state unavailable from the REST review-comments API. */
 async function fetchReviewThreadStateViaGh(
   resolved: ResolvedPr,
-): Promise<Map<number, GhReviewThreadState>> {
+): Promise<{
+  byCommentId: Map<number, GhReviewThreadState>;
+  unavailable: boolean;
+}> {
   const query = `
     query ReviewThreads($owner: String!, $repo: String!, $number: Int!, $cursor: String) {
       repository(owner: $owner, name: $repo) {
@@ -1065,9 +1403,13 @@ async function fetchReviewThreadStateViaGh(
             nodes {
               id
               isResolved
+              isOutdated
               viewerCanResolve
               viewerCanUnresolve
-              comments(first: 100) { nodes { databaseId viewerDidAuthor } }
+              comments(first: 100) {
+                nodes { databaseId viewerDidAuthor }
+                pageInfo { hasNextPage endCursor }
+              }
             }
             pageInfo { hasNextPage endCursor }
           }
@@ -1075,29 +1417,53 @@ async function fetchReviewThreadStateViaGh(
       }
     }
   `;
+  const threadCommentsQuery = `
+    query ReviewThreadComments($threadId: ID!, $cursor: String) {
+      node(id: $threadId) {
+        ... on PullRequestReviewThread {
+          comments(first: 100, after: $cursor) {
+            nodes { databaseId viewerDidAuthor }
+            pageInfo { hasNextPage endCursor }
+          }
+        }
+      }
+    }
+  `;
   const byCommentId = new Map<number, GhReviewThreadState>();
+  let unavailable = false;
   let cursor: string | null = null;
   try {
     do {
-      const { stdout } = await execWithInput(
-        "gh",
-        ["api", "graphql", ...ghHostnameArgs(resolved), "--input", "-"],
-        JSON.stringify({
-          query,
-          variables: {
-            owner: resolved.owner,
-            repo: resolved.repo,
-            number: resolved.pullNumber,
-            cursor,
-          },
-        }),
+      const { stdout } = await withGithubRetry(() =>
+        execWithInput(
+          "gh",
+          ["api", "graphql", ...ghHostnameArgs(resolved), "--input", "-"],
+          JSON.stringify({
+            query,
+            variables: {
+              owner: resolved.owner,
+              repo: resolved.repo,
+              number: resolved.pullNumber,
+              cursor,
+            },
+          }),
+        ),
       );
       const parsed = JSON.parse(stdout) as any;
+      if (Array.isArray(parsed?.errors) && parsed.errors.length > 0) {
+        unavailable = true;
+        break;
+      }
       const connection = parsed?.data?.repository?.pullRequest?.reviewThreads;
-      for (const node of connection?.nodes ?? []) {
+      if (!connection) {
+        unavailable = true;
+        break;
+      }
+      for (const node of connection.nodes ?? []) {
         const state: GhReviewThreadState = {
           id: node.id,
           isResolved: Boolean(node.isResolved),
+          isOutdated: Boolean(node.isOutdated),
           viewerCanResolve: Boolean(node.viewerCanResolve),
           viewerCanUnresolve: Boolean(node.viewerCanUnresolve),
         };
@@ -1109,15 +1475,50 @@ async function fetchReviewThreadStateViaGh(
             });
           }
         }
+        let commentCursor: string | null = node.comments?.pageInfo?.hasNextPage
+          ? (node.comments.pageInfo.endCursor ?? null)
+          : null;
+        while (commentCursor && node.id) {
+          const pageRes = await withGithubRetry(() =>
+            execWithInput(
+              "gh",
+              ["api", "graphql", ...ghHostnameArgs(resolved), "--input", "-"],
+              JSON.stringify({
+                query: threadCommentsQuery,
+                variables: { threadId: node.id, cursor: commentCursor },
+              }),
+            ),
+          );
+          const pageParsed = JSON.parse(pageRes.stdout) as any;
+          if (
+            Array.isArray(pageParsed?.errors) &&
+            pageParsed.errors.length > 0
+          ) {
+            unavailable = true;
+            break;
+          }
+          const pageComments = pageParsed?.data?.node?.comments;
+          for (const comment of pageComments?.nodes ?? []) {
+            if (typeof comment.databaseId === "number") {
+              byCommentId.set(comment.databaseId, {
+                ...state,
+                viewerDidAuthor: Boolean(comment.viewerDidAuthor),
+              });
+            }
+          }
+          commentCursor = pageComments?.pageInfo?.hasNextPage
+            ? (pageComments.pageInfo.endCursor ?? null)
+            : null;
+        }
       }
-      cursor = connection?.pageInfo?.hasNextPage
+      cursor = connection.pageInfo?.hasNextPage
         ? (connection.pageInfo.endCursor ?? null)
         : null;
     } while (cursor);
   } catch {
-    // REST comments remain useful when GraphQL thread state is unavailable.
+    unavailable = true;
   }
-  return byCommentId;
+  return { byCommentId, unavailable };
 }
 
 // ── Submitting reviews ─────────────────────────────────────────────────
@@ -1131,6 +1532,10 @@ export interface SubmitInput {
   commitId?: string;
   /** When set, attach comments onto this PENDING review instead of creating a new one. */
   pendingReviewId?: number;
+  /** GraphQL node_id of `pendingReviewId`, when already cached on the session. */
+  pendingReviewNodeId?: string;
+  /** Existing body of `pendingReviewId`, preserved when attaching file-level drafts with an empty note. */
+  pendingReviewBody?: string;
 }
 
 export interface SubmitOutput {
@@ -1139,6 +1544,14 @@ export interface SubmitOutput {
   reviewUrl?: string;
   /** Number of inline comments that failed to land (anchors to deleted lines, etc.). */
   failedComments?: number;
+  /** Exact local comment ids that were successfully attached/submitted. */
+  submittedCommentIds?: string[];
+  /** Exact local comment ids that failed to attach. */
+  failedCommentIds?: string[];
+  /** Per-comment errors from GraphQL pending review attachment. */
+  failedErrors?: Array<{ index: number; error: string }>;
+  /** True when a transport timeout/reset leaves the GitHub outcome unknown. */
+  ambiguousOutcome?: boolean;
   /** Which auth path we used. */
   authSource: AuthSource;
   /** First error message (if any), for the UI to show. */
@@ -1163,7 +1576,7 @@ export async function submitReview(input: SubmitInput): Promise<SubmitOutput> {
     };
   }
   const ready = prepared.input;
-  const gh = await detectGhCli();
+  const gh = await detectGhCli(ready.resolved.host);
   if (gh.available && gh.authenticated) {
     return submitViaGh(ready);
   }
@@ -1184,7 +1597,8 @@ async function prepareSubmitInputWithAttachments(
   input: SubmitInput,
 ): Promise<{ input: SubmitInput } | { error: string }> {
   const comments = input.comments ?? [];
-  const bodies = [input.body ?? "", ...comments.map((c) => c.body ?? "")];
+  const formattedBodies = comments.map((c) => formatDraftCommentBody(c));
+  const bodies = [input.body ?? "", ...formattedBodies];
   const { rewriteLocalAttachmentsInBodies } = await import(
     "./github-attachments.js"
   );
@@ -1200,7 +1614,8 @@ async function prepareSubmitInputWithAttachments(
       body: body ?? "",
       comments: comments.map((c, i) => ({
         ...c,
-        body: commentBodies[i] ?? c.body,
+        replies: [],
+        body: commentBodies[i] ?? formattedBodies[i],
       })),
     },
   };
@@ -1241,32 +1656,54 @@ export interface GhReviewComment {
  *   into the review body via {@link buildReviewPayload}.
  */
 
-export function expandMultiLineComments(
+export function formatDraftCommentBody(comment: ReviewComment): string {
+  const replies = (comment.replies ?? []).filter(
+    (reply) => reply.body.trim().length > 0,
+  );
+  if (replies.length === 0) return comment.body;
+  const formatted = replies.map((reply) => {
+    const label =
+      reply.role === "agent"
+        ? `**agent${reply.model ? ` (${reply.model})` : ""}:** `
+        : "";
+    return `> ${label}${reply.body.trim().replace(/\n/g, "\n> ")}`;
+  });
+  return `${comment.body}\n\n${formatted.join("\n\n")}`;
+}
+
+export function expandMultiLineCommentsWithIds(
   comments: ReviewComment[],
-): GhReviewComment[] {
-  const flat: GhReviewComment[] = [];
+): Array<{ commentId: string; payload: GhReviewComment }> {
+  const flat: Array<{ commentId: string; payload: GhReviewComment }> = [];
   for (const c of comments) {
     if (c.status !== "open") continue;
     if (c.lineNumber === 0) continue;
     const path = canonicalReviewPath(c.filePath);
     const side: "LEFT" | "RIGHT" = c.side === "deletions" ? "LEFT" : "RIGHT";
-    const start =
-      c.startLineNumber && c.startLineNumber < c.lineNumber
-        ? c.startLineNumber
-        : undefined;
+    const rawStart = c.startLineNumber;
+    const hasRange =
+      rawStart != null && rawStart > 0 && rawStart !== c.lineNumber;
+    const start = hasRange ? Math.min(rawStart, c.lineNumber) : undefined;
+    const end = hasRange ? Math.max(rawStart, c.lineNumber) : c.lineNumber;
     const entry: GhReviewComment = {
       path,
-      line: c.lineNumber,
+      line: end,
       side,
-      body: c.body,
+      body: formatDraftCommentBody(c),
     };
     if (start !== undefined) {
       entry.start_line = start;
       entry.start_side = side;
     }
-    flat.push(entry);
+    flat.push({ commentId: c.id, payload: entry });
   }
   return flat;
+}
+
+export function expandMultiLineComments(
+  comments: ReviewComment[],
+): GhReviewComment[] {
+  return expandMultiLineCommentsWithIds(comments).map((item) => item.payload);
 }
 
 export function buildReviewPayload(
@@ -1288,7 +1725,7 @@ export function buildReviewPayload(
   if (fileLevel.length > 0) {
     const sections = fileLevel.map((c) => {
       const path = canonicalReviewPath(c.filePath);
-      return `**\`${path}\`:** ${c.body}`;
+      return `**\`${path}\`:** ${formatDraftCommentBody(c)}`;
     });
     const block = ["### File comments", ...sections].join("\n\n");
     body = body ? `${body}\n\n${block}` : block;
@@ -1354,44 +1791,104 @@ async function submitViaGh(input: SubmitInput): Promise<SubmitOutput> {
     } catch {
       // not JSON
     }
-    const ghMessage = parsed?.message || stderr.trim();
+    const ghMessage =
+      [parsed?.message, formatGithubErrors(parsed?.errors)]
+        .filter(Boolean)
+        .join(": ") || stderr.trim();
     return {
       ok: false,
       authSource: "gh",
       error: ghMessage,
+      ...(isAmbiguousSubmitError(err) ? { ambiguousOutcome: true } : {}),
     };
   }
 }
 
 async function submitOntoPendingReview(
   input: SubmitInput,
-  authSource: AuthSource,
+  authSource: "gh" | "token",
+  token?: string,
 ): Promise<SubmitOutput> {
   const reviewId = input.pendingReviewId;
   if (reviewId == null) {
     return { ok: false, authSource, error: "pendingReviewId is required" };
   }
-  const payload = buildReviewPayload(input);
-  if (payload.comments.length > 0) {
-    const { addCommentsToPendingReviewViaGh } = await import(
+  const comments = input.comments ?? [];
+  const inlineEntries = expandMultiLineCommentsWithIds(comments);
+  const fileLevelIds = comments
+    .filter((c) => c.status === "open" && c.lineNumber === 0)
+    .map((c) => c.id);
+  const payload =
+    !(input.body ?? "").trim() && fileLevelIds.length > 0 && input.pendingReviewBody
+      ? buildReviewPayload({ ...input, body: input.pendingReviewBody })
+      : buildReviewPayload(input);
+  let submittedCommentIds: string[] = [];
+  let failedCommentIds: string[] = [];
+
+  if (inlineEntries.length > 0) {
+    const { addCommentsToPendingReviewViaGraphql } = await import(
       "./github-pr-actions.js"
     );
-    const attached = await addCommentsToPendingReviewViaGh(
+    const attached = await addCommentsToPendingReviewViaGraphql(
       input.resolved,
       reviewId,
-      payload.comments,
+      input.pendingReviewNodeId,
+      inlineEntries.map((entry) => entry.payload),
+      { authSource, token },
     );
+    submittedCommentIds = attached.attachedIndexes
+      .map((index) => inlineEntries[index]?.commentId)
+      .filter((id): id is string => Boolean(id));
+    failedCommentIds = attached.failedIndexes
+      .map((index) => inlineEntries[index]?.commentId)
+      .filter((id): id is string => Boolean(id));
     if (!attached.ok) {
       return {
         ok: false,
         authSource,
+        reviewId,
         failedComments: attached.failed,
+        submittedCommentIds,
+        failedCommentIds,
+        failedErrors: attached.failedErrors,
         error: attached.error,
+        ...(attached.ambiguousOutcome ? { ambiguousOutcome: true } : {}),
       };
     }
   }
   if (input.decision === "draft") {
-    return { ok: true, authSource, reviewId };
+    if (payload.body) {
+      const { updatePendingReviewBodyViaGh } = await import(
+        "./github-pr-actions.js"
+      );
+      const updated = await updatePendingReviewBodyViaGh(
+        input.resolved,
+        reviewId,
+        payload.body,
+        { authSource, token },
+      );
+      if (!updated.ok) {
+        return {
+          ok: false,
+          authSource,
+          reviewId,
+          submittedCommentIds,
+          failedCommentIds,
+          failedComments: failedCommentIds.length,
+          error: updated.error,
+          ...(updated.ambiguousOutcome ? { ambiguousOutcome: true } : {}),
+        };
+      }
+      submittedCommentIds = [...submittedCommentIds, ...fileLevelIds];
+    }
+    return {
+      ok: true,
+      authSource,
+      reviewId,
+      submittedCommentIds,
+      failedCommentIds,
+      failedComments: 0,
+    };
   }
   const event = decisionToEvent(input.decision);
   if (!event) {
@@ -1402,15 +1899,27 @@ async function submitOntoPendingReview(
     reviewId,
     event,
     payload.body,
+    { authSource, token },
   );
   if (!submitted.ok) {
-    return { ok: false, authSource, error: submitted.error };
+    return {
+      ok: false,
+      authSource,
+      reviewId,
+      submittedCommentIds,
+      failedCommentIds,
+      failedComments: failedCommentIds.length,
+      error: submitted.error,
+      ...(submitted.ambiguousOutcome ? { ambiguousOutcome: true } : {}),
+    };
   }
   return {
     ok: true,
     authSource,
     reviewId,
     reviewUrl: submitted.htmlUrl,
+    submittedCommentIds: [...submittedCommentIds, ...fileLevelIds],
+    failedCommentIds,
     failedComments: 0,
   };
 }
@@ -1420,7 +1929,7 @@ async function submitViaToken(
   token: string,
 ): Promise<SubmitOutput> {
   if (input.pendingReviewId != null) {
-    return submitOntoPendingReview(input, "token");
+    return submitOntoPendingReview(input, "token", token);
   }
   const payload = buildReviewPayload(input);
   const url = `${githubApiBase(input.resolved.host)}/repos/${input.resolved.owner}/${input.resolved.repo}/pulls/${input.resolved.pullNumber}/reviews`;
@@ -1439,10 +1948,21 @@ async function submitViaToken(
     });
     if (!res.ok) {
       const errBody = await res.text().catch(() => "");
+      let parsed: any = null;
+      try {
+        parsed = errBody ? JSON.parse(errBody) : null;
+      } catch {
+        // not JSON
+      }
+      const detail = [parsed?.message, formatGithubErrors(parsed?.errors)]
+        .filter(Boolean)
+        .join(": ");
       return {
         ok: false,
         authSource: "token",
-        error: `HTTP ${res.status}: ${errBody.slice(0, 500)}`,
+        error: detail
+          ? `HTTP ${res.status}: ${detail}`
+          : `HTTP ${res.status}: ${errBody.slice(0, 500)}`,
       };
     }
     const result = (await res.json()) as { id: number; html_url: string };
@@ -1457,6 +1977,7 @@ async function submitViaToken(
       ok: false,
       authSource: "token",
       error: err?.message || "Network error",
+      ...(isAmbiguousSubmitError(err) ? { ambiguousOutcome: true } : {}),
     };
   }
 }
@@ -1518,22 +2039,51 @@ export async function fetchPrChecks(
   headSha: string,
 ): Promise<PrCheck[]> {
   const checks: PrCheck[] = [];
-  try {
-    const endpoint = `repos/${resolved.owner}/${resolved.repo}/commits/${headSha}/check-runs?per_page=100`;
-    const { stdout } = await execFileAsync(
-      "gh",
-      [
-        "api",
-        ...ghHostnameArgs(resolved),
-        endpoint,
-        "--paginate",
-        "--slurp",
-        "-H",
-        "Accept: application/vnd.github+json",
-      ],
-      { encoding: "utf-8", maxBuffer: 10 * 1024 * 1024 },
-    );
-    for (const run of collectCheckRuns(stdout)) {
+  const checkRunsEndpoint = `repos/${resolved.owner}/${resolved.repo}/commits/${headSha}/check-runs?per_page=100`;
+  const statusEndpoint = `repos/${resolved.owner}/${resolved.repo}/commits/${headSha}/status?per_page=100`;
+  const [runsSettled, statusSettled] = await Promise.allSettled([
+    withGithubRetry(() =>
+      execFileAsync(
+        "gh",
+        [
+          "api",
+          ...ghHostnameArgs(resolved),
+          checkRunsEndpoint,
+          "--paginate",
+          "--slurp",
+          "-H",
+          "Accept: application/vnd.github+json",
+        ],
+        {
+          encoding: "utf-8",
+          maxBuffer: 10 * 1024 * 1024,
+          timeout: GH_REQUEST_TIMEOUT_MS,
+        },
+      ),
+    ),
+    withGithubRetry(() =>
+      execFileAsync(
+        "gh",
+        [
+          "api",
+          ...ghHostnameArgs(resolved),
+          statusEndpoint,
+          "-H",
+          "Accept: application/vnd.github+json",
+        ],
+        {
+          encoding: "utf-8",
+          maxBuffer: 10 * 1024 * 1024,
+          timeout: GH_REQUEST_TIMEOUT_MS,
+        },
+      ),
+    ),
+  ]);
+  if (runsSettled.status === "rejected" && statusSettled.status === "rejected") {
+    throw runsSettled.reason;
+  }
+  if (runsSettled.status === "fulfilled") {
+    for (const run of collectCheckRuns(runsSettled.value.stdout)) {
       let state: PrCheck["state"] = "unknown";
       if (run.status === "completed") {
         const c = (run.conclusion ?? "").toLowerCase();
@@ -1555,8 +2105,32 @@ export async function fetchPrChecks(
         detailsUrl: run.html_url ?? null,
       });
     }
-  } catch {
-    // ignore — optional surface
+  }
+  if (statusSettled.status === "fulfilled") {
+    const statusParsed = statusSettled.value.stdout.trim()
+      ? (JSON.parse(statusSettled.value.stdout) as {
+          statuses?: Array<{
+            context?: string;
+            state?: string;
+            description?: string | null;
+            target_url?: string | null;
+          }>;
+        })
+      : {};
+    for (const s of statusParsed.statuses ?? []) {
+      const rawState = (s.state ?? "").toLowerCase();
+      let state: PrCheck["state"] = "unknown";
+      if (rawState === "success") state = "success";
+      else if (rawState === "failure") state = "failure";
+      else if (rawState === "error") state = "error";
+      else if (rawState === "pending") state = "pending";
+      checks.push({
+        name: s.context ?? "status",
+        state,
+        conclusion: s.description ?? null,
+        detailsUrl: s.target_url ?? null,
+      });
+    }
   }
   return checks;
 }
@@ -1745,16 +2319,14 @@ export async function setPrReviewThreadResolved(input: {
       JSON.stringify({ query, variables: { threadId: input.threadId } }),
     );
     const parsed = JSON.parse(stdout) as {
-      errors?: Array<{ message?: string }>;
+      errors?: unknown;
     };
-    if (parsed.errors?.length) {
+    if (Array.isArray(parsed.errors) && parsed.errors.length > 0) {
       return {
         ok: false,
         error:
-          parsed.errors
-            .map((item) => item.message)
-            .filter(Boolean)
-            .join("; ") || "GitHub rejected the thread update",
+          formatGithubErrors(parsed.errors) ||
+          "GitHub rejected the thread update",
       };
     }
     return { ok: true };
@@ -1771,11 +2343,12 @@ function githubCommandError(error: any, fallback: string): string {
   try {
     const parsed = JSON.parse(stdout) as {
       message?: string;
-      errors?: Array<{ message?: string }>;
+      errors?: unknown;
     };
+    const formatted = formatGithubErrors(parsed.errors);
+    if (parsed.message && formatted) return `${parsed.message}: ${formatted}`;
     if (parsed.message) return parsed.message;
-    const messages = parsed.errors?.map((item) => item.message).filter(Boolean);
-    if (messages?.length) return messages.join("; ");
+    if (formatted) return formatted;
   } catch {
     // Fall through to stderr/message.
   }
@@ -1816,6 +2389,7 @@ export async function buildPrSession(ref: string): Promise<PrSession> {
     comments: [],
     existingComments: meta.existingComments,
     existingReviews: meta.existingReviews,
+    ...(meta.threadStateUnavailable ? { threadStateUnavailable: true } : {}),
     mergeBaseSha: meta.mergeBaseSha,
     diffCompleteness: meta.diffCompleteness,
     body: meta.body,
@@ -1848,8 +2422,15 @@ export async function refreshPrSession(session: PrSession): Promise<PrSession> {
     deletions: meta.deletions,
     changedFiles: meta.changedFiles,
     diff: meta.diff,
-    existingComments: meta.existingComments,
-    existingReviews: meta.existingReviews,
+    existingComments: meta.existingCommentsFetchFailed
+      ? session.existingComments
+      : meta.existingComments,
+    existingReviews: meta.existingReviewsFetchFailed
+      ? session.existingReviews
+      : meta.existingReviews,
+    threadStateUnavailable: meta.existingCommentsFetchFailed
+      ? session.threadStateUnavailable
+      : meta.threadStateUnavailable,
     mergeBaseSha: meta.mergeBaseSha,
     diffCompleteness: meta.diffCompleteness,
     body: meta.body,
@@ -1872,7 +2453,17 @@ async function attachPrConversation(
   try {
     const { fetchPrConversationViaGh } = await import("./github-pr-actions.js");
     const convo = await fetchPrConversationViaGh(resolved);
-    return { ...session, ...convo, syncedAt: Date.now() };
+    return {
+      ...session,
+      issueComments: convo.issueComments ?? session.issueComments ?? [],
+      timelineEvents: convo.timelineEvents ?? session.timelineEvents ?? [],
+      ...(convo.timelineTruncated !== undefined
+        ? { timelineTruncated: convo.timelineTruncated }
+        : session.timelineTruncated !== undefined
+          ? { timelineTruncated: session.timelineTruncated }
+          : {}),
+      syncedAt: Date.now(),
+    };
   } catch {
     return { ...session, syncedAt: Date.now() };
   }

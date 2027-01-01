@@ -69,6 +69,31 @@ describe('pr-timeline', () => {
     expect(page.nextCursor).toBe(2)
   })
 
+  it('sorts pending reviews with empty createdAt last after dated items', () => {
+    const items = buildPrTimeline(
+      session({
+        existingReviews: [
+          {
+            id: 10,
+            author: { login: 'carol' },
+            body: 'pending note',
+            state: 'PENDING',
+            submittedAt: null,
+          },
+          {
+            id: 3,
+            author: { login: 'bob' },
+            body: 'Please tweak.',
+            state: 'CHANGES_REQUESTED',
+            submittedAt: '2026-01-03T00:00:00.000Z',
+          },
+        ],
+      }),
+    )
+    expect(items[0]?.kind).toBe('pr-description')
+    expect(items[items.length - 1]?.id).toBe('review:10')
+  })
+
   it('keeps labeled events and drops review-comment noise', () => {
     expect(timelineEventFromGh({ id: 1, event: 'labeled', label: { name: 'bug' }, created_at: 't' })?.event).toBe(
       'labeled',

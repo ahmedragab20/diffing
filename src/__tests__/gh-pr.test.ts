@@ -1,10 +1,15 @@
 // @vitest-environment node
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { createHash } from "node:crypto";
 import type { Hono } from "hono";
 import type { CommentStore } from "../lib/comments.js";
 import { InMemoryPrSessionStore, type PrSession } from "../lib/pr-session.js";
 import type { PlanStore } from "../lib/plans.js";
+
+const testStorage = vi.hoisted(() => ({ dir: "/tmp/test-project-storage" }));
 
 vi.mock("../lib/inspect-capture.js", async (importOriginal) => {
     const actual = await importOriginal<typeof import("../lib/inspect-capture.js")>();
@@ -38,6 +43,16 @@ vi.mock("../lib/github.js", async (importOriginal) => {
         ...actual,
         submitReview: githubMocks.submitReview,
         fetchExistingCommentsViaGh: githubMocks.fetchExistingComments,
+        fetchExistingCommentsViaGhDetailed: async (
+            resolved: unknown,
+            existingReviews: unknown,
+        ) => ({
+            comments: await githubMocks.fetchExistingComments(
+                resolved,
+                existingReviews,
+            ),
+            threadStateUnavailable: false,
+        }),
         fetchExistingReviewsViaGh: githubMocks.fetchExistingReviews,
         updatePrReviewComment: githubMocks.updateComment,
         deletePrReviewComment: githubMocks.deleteComment,
@@ -92,8 +107,10 @@ vi.mock("../lib/git.js", () => ({
     getBranchNameAsync: vi.fn(async () => "main"),
     getUntrackedFilePathsAsync: vi.fn(async () => []),
     getRepoRoot: vi.fn(() => "/tmp/test-repo"),
-    getProjectStorageDir: vi.fn(() => "/tmp/test-project-storage"),
+    getProjectStorageDir: vi.fn(() => testStorage.dir),
     getShowDiff: vi.fn(() => ""),
+    clearTabSizeCache: vi.fn(),
+    getGitDir: vi.fn(() => ""),
 }));
 
 vi.mock("../lib/settings.js", () => ({
@@ -120,6 +137,9 @@ class MockCommentStore implements CommentStore {
     }
     async update() {
         return null;
+    }
+    async updateAnchors() {
+        return { updated: 0, skipped: 0 };
     }
     async remove() {
         return false;
@@ -257,6 +277,7 @@ describe("gh-pr endpoints (integration)", () => {
 
     beforeEach(async () => {
         vi.clearAllMocks();
+        testStorage.dir = mkdtempSync(join(tmpdir(), "diffing-gh-pr-test-"));
         githubMocks.submitReview.mockResolvedValue({
             ok: true,
             reviewId: 55,
@@ -309,6 +330,7 @@ describe("gh-pr endpoints (integration)", () => {
 
     afterEach(() => {
         vi.unstubAllGlobals();
+        rmSync(testStorage.dir, { recursive: true, force: true });
     });
 
     it("GET /api/gh/session returns 200 prMode:false when no session", async () => {
@@ -1329,7 +1351,9 @@ index 111..222 100644
         );
         expect(res.status).toBe(200);
         const synced = await prStore.get();
+        // Timestamp-based draft pruning was removed so mid-flight drafts are never lost on sync.
         expect(synced?.comments.map((comment) => comment.id)).toEqual([
+            "published-local",
             "new-draft",
         ]);
         expect(synced?.existingReviews?.[0].body).toBe("Overall approval note");
@@ -1479,7 +1503,7 @@ index 111..222 100644
         await Promise.resolve();
         release();
         const statuses = await Promise.all([first, second]);
-        expect(statuses.map((res) => res.status)).toEqual([200, 200]);
+        expect(statuses.map((res) => res.status)).toEqual([200, 409]);
         expect(githubMocks.submitReview).toHaveBeenCalledTimes(1);
         expect(githubMocks.submitReview.mock.calls[0][0].commitId).toBe("head");
     });
@@ -1930,6 +1954,49 @@ index 111..222 100644
         expect((await prStore.get())?.comments).toHaveLength(1);
     });
 
+    it("POST /api/gh/reviews/:id/submit fails before attaching inline drafts when review note attachment rewrite fails", async () => {
+        githubMocks.addCommentsToPendingReview.mockClear();
+        await prStore.set({
+            ...baseSession,
+            existingReviews: [
+                {
+                    id: 88,
+                    author: { login: "octocat" },
+                    body: "still drafting",
+                    state: "PENDING",
+                    submittedAt: null,
+                },
+            ],
+            comments: [
+                {
+                    id: "c1",
+                    filePath: "src/x.ts",
+                    side: "additions",
+                    lineNumber: 1,
+                    lineContent: "+ x",
+                    body: "nit",
+                    status: "open",
+                    createdAt: 1,
+                    replies: [],
+                },
+            ],
+        });
+        const res = await app.fetch(
+            new Request("http://localhost/api/gh/reviews/88/submit", {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({
+                    event: "COMMENT",
+                    body: "see ![missing](/api/attachments/pasted_image_00000000-0000-0000-0000-000000000000.png)",
+                }),
+            }),
+        );
+        expect(res.status).toBe(400);
+        expect(githubMocks.addCommentsToPendingReview).not.toHaveBeenCalled();
+        expect(githubMocks.submitPendingReview).not.toHaveBeenCalled();
+        expect((await prStore.get())?.comments).toHaveLength(1);
+    });
+
     it("POST /api/gh/pr/close and reopen persist state", async () => {
         await prStore.set(baseSession);
         const closed = await app.fetch(
@@ -1994,9 +2061,226 @@ index 111..222 100644
         expect(githubMocks.applyPrSuggestion).not.toHaveBeenCalled();
     });
 
+    it("POST /api/gh/reviews/:id/submit preserves review.body when note is omitted and formats file-level replies once", async () => {
+        await prStore.set({
+            ...baseSession,
+            existingReviews: [
+                {
+                    id: 88,
+                    author: { login: "octocat" },
+                    body: "Existing summary",
+                    state: "PENDING",
+                    submittedAt: null,
+                },
+            ],
+            comments: [
+                {
+                    id: "fl1",
+                    filePath: "src/file.ts",
+                    side: "additions",
+                    lineNumber: 0,
+                    lineContent: "",
+                    body: "File overview",
+                    status: "open",
+                    createdAt: 1,
+                    replies: [
+                        {
+                            id: "r1",
+                            role: "agent",
+                            model: "test-model",
+                            body: "Handled it",
+                            createdAt: 2,
+                        },
+                    ],
+                },
+            ],
+        });
+        const res = await app.fetch(
+            new Request("http://localhost/api/gh/reviews/88/submit", {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({ event: "COMMENT" }),
+            }),
+        );
+        expect(res.status).toBe(200);
+        const sentBody = githubMocks.submitPendingReview.mock.calls[0]?.[3] as string;
+        expect(sentBody).toContain("Existing summary");
+        expect(sentBody).toContain("File overview");
+        expect(sentBody.match(/Handled it/g)).toHaveLength(1);
+        const updated = await prStore.get();
+        expect(updated?.existingReviews?.[0]?.body).toBe(sentBody);
+    });
+
+    it("POST /api/gh/reviews/:id/submit rejects concurrent submits with 409", async () => {
+        await prStore.set({
+            ...baseSession,
+            existingReviews: [
+                {
+                    id: 88,
+                    author: { login: "octocat" },
+                    body: "pending",
+                    state: "PENDING",
+                    submittedAt: null,
+                },
+            ],
+        });
+        let release!: () => void;
+        let markStarted!: () => void;
+        const started = new Promise<void>((resolve) => {
+            markStarted = resolve;
+        });
+        githubMocks.submitPendingReview.mockImplementationOnce(
+            () =>
+                new Promise((resolve) => {
+                    markStarted();
+                    release = () =>
+                        resolve({ ok: true, htmlUrl: "https://github.test/review/88" });
+                }),
+        );
+        const req = () =>
+            app.fetch(
+                new Request("http://localhost/api/gh/reviews/88/submit", {
+                    method: "POST",
+                    headers: { "Content-Type": "application/json" },
+                    body: JSON.stringify({ event: "COMMENT", body: "done" }),
+                }),
+            );
+        const firstPromise = req();
+        const secondRes = await req();
+        expect(secondRes.status).toBe(409);
+        const delRes = await app.fetch(
+            new Request("http://localhost/api/gh/reviews/88", {
+                method: "DELETE",
+            }),
+        );
+        expect(delRes.status).toBe(409);
+        const attachRes = await app.fetch(
+            new Request("http://localhost/api/gh/reviews/88/comments", {
+                method: "POST",
+            }),
+        );
+        expect(attachRes.status).toBe(409);
+        const submitRes = await app.fetch(
+            new Request("http://localhost/api/gh/submit", {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({ decision: "comment", body: "race" }),
+            }),
+        );
+        expect(submitRes.status).toBe(409);
+        await started;
+        release();
+        const firstRes = await firstPromise;
+        expect(firstRes.status).toBe(200);
+        expect(githubMocks.submitPendingReview).toHaveBeenCalledTimes(1);
+        expect(githubMocks.deletePendingReview).not.toHaveBeenCalled();
+        expect(githubMocks.addCommentsToPendingReview).not.toHaveBeenCalled();
+        expect(githubMocks.submitReview).not.toHaveBeenCalled();
+
+        // Subsequent submit succeeds once submitInFlight is released.
+        await prStore.set({
+            ...baseSession,
+            existingReviews: [
+                {
+                    id: 89,
+                    author: { login: "octocat" },
+                    body: "next",
+                    state: "PENDING",
+                    submittedAt: null,
+                },
+            ],
+        });
+        const nextRes = await app.fetch(
+            new Request("http://localhost/api/gh/reviews/89/submit", {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({ event: "COMMENT", attachDrafts: false }),
+            }),
+        );
+        expect(nextRes.status).toBe(200);
+        expect((await prStore.get())?.existingReviews?.[0]?.body).toBe("next");
+    });
+
+    it("POST /api/gh/reviews/:id/submit honors attachDrafts:false and preserves review.body when note is omitted with no file-level drafts", async () => {
+        githubMocks.addCommentsToPendingReview.mockClear();
+        githubMocks.submitPendingReview.mockClear();
+        await prStore.set({
+            ...baseSession,
+            existingReviews: [
+                {
+                    id: 88,
+                    author: { login: "octocat" },
+                    body: "Keep this summary",
+                    state: "PENDING",
+                    submittedAt: null,
+                },
+            ],
+            comments: [
+                {
+                    id: "c1",
+                    filePath: "src/x.ts",
+                    side: "additions",
+                    lineNumber: 1,
+                    lineContent: "+ x",
+                    body: "draft stays local",
+                    status: "open",
+                    createdAt: 1,
+                    replies: [],
+                },
+            ],
+        });
+        const res = await app.fetch(
+            new Request("http://localhost/api/gh/reviews/88/submit", {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({ event: "COMMENT", attachDrafts: false }),
+            }),
+        );
+        expect(res.status).toBe(200);
+        expect(githubMocks.addCommentsToPendingReview).not.toHaveBeenCalled();
+        expect(githubMocks.submitPendingReview.mock.calls[0]?.[3]).toBeUndefined();
+        const after = await prStore.get();
+        expect(after?.comments).toHaveLength(1);
+        expect(after?.existingReviews?.[0]?.body).toBe("Keep this summary");
+    });
+
+    it("POST /api/gh/submit forwards pendingReviewBody for pendingReviewId", async () => {
+        githubMocks.submitReview.mockClear();
+        await prStore.set({
+            ...baseSession,
+            existingReviews: [
+                {
+                    id: 77,
+                    nodeId: "PRR_77",
+                    author: { login: "octocat" },
+                    body: "Existing pending note",
+                    state: "PENDING",
+                    submittedAt: null,
+                },
+            ],
+        });
+        const res = await app.fetch(
+            new Request("http://localhost/api/gh/submit", {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({
+                    decision: "comment",
+                    body: "",
+                    pendingReviewId: 77,
+                }),
+            }),
+        );
+        expect(res.status).toBe(200);
+        expect(githubMocks.submitReview).toHaveBeenCalledWith(
+            expect.objectContaining({
+                pendingReviewId: 77,
+                pendingReviewNodeId: "PRR_77",
+                pendingReviewBody: "Existing pending note",
+            }),
+        );
+    });
+
     it("unviews changed files after a PR head refresh", async () => {
-        const { rmSync } = await import("node:fs");
-        rmSync("/tmp/test-project-storage/viewed.json", { force: true });
         const patch1 = `diff --git a/a.ts b/a.ts
 index 111..222 100644
 --- a/a.ts

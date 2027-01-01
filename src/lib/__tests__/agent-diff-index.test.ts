@@ -357,6 +357,10 @@ rename to new name.ts
     ])
     expect('hunks' in indexHunks(index, 0, 0, 10, 11)).toBe(true)
     expect('rows' in indexSlice(index, 0, 0, 10, 256 * 1024, 11)).toBe(true)
+    expect(indexSlice(index, 99, 0, 10, 256 * 1024, 11)).toEqual({
+      error: 'file index not found',
+      status: 404,
+    })
   })
 
   it('filters search hits to matching files', () => {

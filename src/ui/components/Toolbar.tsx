@@ -126,8 +126,8 @@ interface ToolbarProps {
 	sending: boolean;
 	comments: ReviewComment[];
 	viewedFileCount: number;
-	onEditComment: (id: string, body: string) => void;
-	onDeleteComment: (id: string) => void;
+	onEditComment: (id: string, body: string) => void | Promise<unknown>;
+	onDeleteComment: (id: string) => void | Promise<unknown>;
 	sidebarCollapsed?: boolean;
 	onToggleSidebar?: () => void;
 	/** Zen mode: toolbar hidden; this button is the entry point while off. */

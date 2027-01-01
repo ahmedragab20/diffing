@@ -753,21 +753,39 @@ export function MockupReviewApp() {
 		const frame = frameRef.current;
 		const stage = frame?.parentElement;
 		if (!stage || !frame) return;
+		let rafId = 0;
+		let lastFloor = -1;
+		let lastBorder = -1;
 		const measure = () => {
 			const style = getComputedStyle(stage);
 			const pad =
 				(Number.parseFloat(style.paddingTop) || 0) +
 				(Number.parseFloat(style.paddingBottom) || 0);
 			const floor = Math.max(0, Math.round(stage.clientHeight - pad));
-			setStageFloor((prev) => (prev === floor ? prev : floor));
-			const border = Math.max(0, frame.offsetHeight - frame.clientHeight);
-			setFrameBorder((prev) => (prev === border ? prev : border));
+			if (floor !== lastFloor) {
+				lastFloor = floor;
+				setStageFloor((prev) => (prev === floor ? prev : floor));
+			}
+			const border = Math.max(0, Math.round(frame.offsetHeight - frame.clientHeight));
+			if (border !== lastBorder) {
+				lastBorder = border;
+				setFrameBorder((prev) => (prev === border ? prev : border));
+			}
 		};
 		measure();
 		if (typeof ResizeObserver === "undefined") return;
-		const observer = new ResizeObserver(measure);
+		const observer = new ResizeObserver(() => {
+			if (rafId) return;
+			rafId = requestAnimationFrame(() => {
+				rafId = 0;
+				measure();
+			});
+		});
 		observer.observe(stage);
-		return () => observer.disconnect();
+		return () => {
+			if (rafId) cancelAnimationFrame(rafId);
+			observer.disconnect();
+		};
 	}, [active?.id, srcdoc, zen]);
 
 	// Scope change (mockup / screen / version / viewport) clears transient UI state.

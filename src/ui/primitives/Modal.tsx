@@ -1,5 +1,5 @@
 import { Dialog } from '@base-ui-components/react/dialog'
-import type { ReactNode } from 'react'
+import { useRef, type ReactNode } from 'react'
 
 interface ModalProps {
   open: boolean
@@ -36,16 +36,32 @@ export function Modal({
   ariaBusy,
   children,
 }: ModalProps) {
+  const popupRef = useRef<HTMLDivElement>(null)
+
   return (
     <Dialog.Root
       open={open}
-      onOpenChange={(next) => {
-        if (!next) onClose()
+      onOpenChange={(next, details) => {
+        if (!next) {
+          if (details?.reason === 'escape-key' && details.event?.defaultPrevented) {
+            details.cancel()
+            return
+          }
+          const popup = popupRef.current
+          const modals = document.querySelectorAll('.ui-modal-popup[data-open]')
+          if (popup && modals.length > 0 && modals[modals.length - 1] !== popup) {
+            details?.cancel?.()
+            details?.allowPropagation?.()
+            return
+          }
+          onClose()
+        }
       }}
     >
       <Dialog.Portal>
         <Dialog.Backdrop className="ui-modal-backdrop" />
         <Dialog.Popup
+          ref={popupRef}
           className={`ui-modal-popup ${className ?? ''}`}
           aria-label={ariaLabel}
           initialFocus={initialFocus}

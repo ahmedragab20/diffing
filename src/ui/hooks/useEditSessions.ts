@@ -346,12 +346,25 @@ export function useEditSessions({
             !("_pending" in a.metadata) &&
             !("_existingPr" in a.metadata),
         )
-        .map((a) => ({
-          id: (a.metadata as ReviewComment).id,
-          side: a.side,
-          lineNumber: a.lineNumber,
-          startLineNumber: undefined,
-        }));
+        .map((a) => {
+          const comment = a.metadata as ReviewComment;
+          let startLineNumber: number | undefined;
+          if (
+            typeof comment.startLineNumber === "number" &&
+            comment.startLineNumber > 0 &&
+            comment.startLineNumber < comment.lineNumber
+          ) {
+            const delta = a.lineNumber - comment.lineNumber;
+            const shifted = Math.max(1, comment.startLineNumber + delta);
+            startLineNumber = shifted < a.lineNumber ? shifted : undefined;
+          }
+          return {
+            id: comment.id,
+            side: a.side,
+            lineNumber: a.lineNumber,
+            startLineNumber,
+          };
+        });
       const res = await fetch("/api/edit-save", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -366,6 +379,7 @@ export function useEditSessions({
         ok?: boolean;
         error?: string;
         conflict?: boolean;
+        fileSaved?: boolean;
         hash?: string;
       };
       if (!res.ok) {
@@ -376,6 +390,16 @@ export function useEditSessions({
         setSessions((prev) => {
           const s = prev.get(path);
           if (!s) return prev;
+          if (json.fileSaved === true && typeof json.hash === "string") {
+            return new Map(prev).set(path, {
+              ...s,
+              seedContent: current.draft,
+              baseHash: json.hash,
+              dirty: normalizeEol(s.draft) !== normalizeEol(current.draft),
+              saving: false,
+              error,
+            });
+          }
           return new Map(prev).set(path, { ...s, saving: false, error });
         });
         return;

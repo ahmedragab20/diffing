@@ -201,4 +201,69 @@ describe("useViewportActiveFileTracking", () => {
     await flushRaf();
     expect(screen.getByTestId("active").textContent).toBe("b.ts");
   });
+
+  it("defers observation until enabled flips true", async () => {
+    document.body.innerHTML =
+      '<div id="file-a.ts"></div><div id="file-b.ts"></div><div id="file-c.ts"></div>';
+    mockRect("file-a.ts", 0, 100);
+    mockRect("file-b.ts", 50, 550);
+    mockRect("file-c.ts", 2000, 2100);
+
+    function GatedHarness({ enabled }: { enabled: boolean }) {
+      const [active, setActive] = useState<string | null>(null);
+      useViewportActiveFileTracking(
+        files,
+        active,
+        setActive,
+        { current: 0 },
+        {},
+        enabled,
+      );
+      return <span data-testid="active">{active ?? "none"}</span>;
+    }
+
+    const { rerender } = render(<GatedHarness enabled={false} />);
+    await flushRaf();
+    expect(screen.getByTestId("active").textContent).toBe("none");
+
+    rerender(<GatedHarness enabled={true} />);
+    await flushRaf();
+    expect(screen.getByTestId("active").textContent).toBe("b.ts");
+  });
+
+  it("keeps explicit selection sticky past suppressMs until scroll moves > 24px", async () => {
+    document.body.innerHTML =
+      '<div id="file-a.ts"></div><div id="file-b.ts"></div><div id="file-c.ts"></div>';
+    mockRect("file-a.ts", 0, 100);
+    mockRect("file-b.ts", 50, 550);
+    mockRect("file-c.ts", 2000, 2100);
+
+    let scrollY = 1000;
+    Object.defineProperty(window, "scrollY", {
+      configurable: true,
+      get: () => scrollY,
+    });
+
+    const suppressRef = { current: Date.now() };
+    render(<Harness suppressRef={suppressRef} />);
+    await flushRaf();
+    expect(screen.getByTestId("active").textContent).toBe("none");
+
+    // Past the 250ms settle window, small <=24px shifts stay sticky.
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    act(() => {
+      scrollY = 1020;
+      window.dispatchEvent(new Event("scroll"));
+    });
+    await flushRaf();
+    expect(screen.getByTestId("active").textContent).toBe("none");
+
+    // Scrolling > 24px unlocks viewport tracking.
+    act(() => {
+      scrollY = 1030;
+      window.dispatchEvent(new Event("scroll"));
+    });
+    await flushRaf();
+    expect(screen.getByTestId("active").textContent).toBe("b.ts");
+  });
 });

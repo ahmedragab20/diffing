@@ -19,7 +19,7 @@ diffing plan submit PLAN.md --model "<model>"  # Submit plan for review
 diffing plan await         # Sync wait for verdict (prefer park after submit)
 printf '%s' "$html" | diffing mockup submit - --title T --model "<model>"  # Submit HTML mockup (never a repo file)
 diffing mockup await       # Sync wait for mockup verdict (prefer park after submit)
-diffing await-review       # Sync wait for Send to agent (prefer park when later)
+diffing await-review       # Sync wait for next Send to agent (pass --replay-last for previous round)
 diffing comments --open              # Dump open review comments as XML
 diffing comments --format md         # Markdown export
 diffing reply <id> --body "..." --model "<model>"  # Reply to comment
@@ -94,7 +94,7 @@ diffing                      # launches server + UI
 
 # Agent finishes:
 # Sync:  diffing await-review
-# Async: share URL, park; when human says ready → await-review once or comments --open
+# Async: share URL, park; when human says ready → await-review --replay-last or comments --open
 # process comments as in Code Review above
 ```
 
@@ -202,7 +202,7 @@ diffing unresolve <id>
 diffing comment edit <id> --body <text>
 diffing comment delete <id>
 diffing progress --message "…" [--model] [--pct]
-diffing await-review [--timeout <sec>]
+diffing await-review [--timeout <sec>] [--replay-last | --since <round>]
 diffing url
 diffing mode [web|tui]
 diffing sessions [list|use|open|stop|kill]

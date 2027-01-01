@@ -622,6 +622,12 @@ function preprocessOptionalValueArgs(rawArgs: string[]): string[] {
   for (let i = 0; i < rawArgs.length; i++) {
     const arg = rawArgs[i]
 
+    // Stop preprocessing at `--` so pathspecs after it pass through verbatim.
+    if (arg === '--') {
+      out.push(...rawArgs.slice(i))
+      break
+    }
+
     // Standalone short form: exactly "-C" / "-M" / "-B" (no attached value).
     if (arg.length === 2 && arg[0] === '-' && SHORTS[arg[1]!]) {
       const cfg = SHORTS[arg[1]!]!
@@ -724,7 +730,11 @@ export function parseDiffOptions(
   if (values.view) opts.viewOnly = true
 
   // ── Staging / merge ───────────────────────────────
-  if (values.staged || values.cached) opts.staged = true
+  if (values.staged || values.cached) {
+    opts.staged = true
+    opts.includeUnstaged = false
+    opts.includeUntracked = false
+  }
   if (values.merge) opts.merge = true
 
   // ── Algorithm ─────────────────────────────────────
@@ -868,9 +878,9 @@ export function parseDiffOptions(
     for (let i = dashDashIdx + 1; i < rawArgs.length; i++) {
       opts.pathspecs.push(rawArgs[i])
     }
-    const pathspecSet = new Set(opts.pathspecs)
-    for (const p of positionals) {
-      if (!pathspecSet.has(p)) opts.revisions.push(p)
+    const revCount = Math.max(0, positionals.length - opts.pathspecs.length)
+    for (let i = 0; i < revCount; i++) {
+      opts.revisions.push(positionals[i])
     }
   } else {
     // No -- separator → positional args are revisions
@@ -894,9 +904,13 @@ export function parseDiffOptions(
     opts.outputMode = 'terminal'
   }
 
-  // The native index accepts only a conventional unified patch. Flags that
-  // replace or decorate that format retain exact git behavior by routing to
-  // terminal mode instead of producing an empty or subtly corrupt TUI.
+  // The native index and web patch parser accept only conventional unified
+  // diffs. Word-diff stays allowed in TUI mode because buildTuiGitDiffArgs
+  // strips it for native intraline rendering; in web/auto mode it routes to
+  // terminal so git's word-diff output is preserved verbatim.
+  if (opts.wordDiff && opts.outputMode !== 'tui') {
+    opts.outputMode = 'terminal'
+  }
   if (
     opts.outputFormat ||
     opts.patchWithRaw ||
@@ -923,6 +937,53 @@ export function parseDiffOptions(
   }
 
   return opts
+}
+
+/**
+ * Build diff modifier flags that apply cleanly to both unstaged and staged
+ * `git diff` calls in standard web mode (no revisions, pathspecs, `--staged`,
+ * `--merge`, `--base`, `--ours`, or `--theirs`).
+ */
+export function buildDiffModifierArgs(opts: DiffOptions): string[] {
+  const args: string[] = []
+
+  // ── Algorithm ─────────────────────────────────────
+  if (opts.algorithm) args.push(`--diff-algorithm=${opts.algorithm}`)
+  if (opts.noIndentHeuristic) args.push('--no-indent-heuristic')
+  if (opts.anchored) args.push(`--anchored=${opts.anchored}`)
+
+  // ── Whitespace ────────────────────────────────────
+  if (opts.ignoreSpaceChange) args.push('--ignore-space-change')
+  if (opts.ignoreAllSpace) args.push('--ignore-all-space')
+  if (opts.ignoreBlankLines) args.push('--ignore-blank-lines')
+  if (opts.ignoreCrAtEol) args.push('--ignore-cr-at-eol')
+
+  // ── Context ───────────────────────────────────────
+  if (opts.unifiedContext !== undefined) args.push(`--unified=${opts.unifiedContext}`)
+  if (opts.interHunkContext !== undefined) args.push(`--inter-hunk-context=${opts.interHunkContext}`)
+  if (opts.functionContext) args.push('--function-context')
+
+  // ── Moved / copied ────────────────────────────────
+  if (opts.findCopies !== undefined) {
+    args.push(opts.findCopies === 40 ? '-C' : `-C${opts.findCopies}`)
+  }
+  if (opts.findCopiesHarder) args.push('--find-copies-harder')
+  if (opts.findRenames !== undefined) {
+    args.push(opts.findRenames === 50 ? '-M' : `-M${opts.findRenames}`)
+  }
+  if (opts.breakRewrites !== undefined) {
+    args.push(`-B${opts.breakRewrites}`)
+  }
+  if (opts.noRenames) args.push('--no-renames')
+
+  // ── Misc ──────────────────────────────────────────
+  if (opts.binary) args.push('--binary')
+  if (opts.fullIndex) args.push('--full-index')
+  if (opts.text) args.push('--text')
+  if (opts.itaVisible) args.push('--ita-visible')
+  if (opts.ignoreSubmodules) args.push(`--ignore-submodules=${opts.ignoreSubmodules}`)
+
+  return args
 }
 
 /**

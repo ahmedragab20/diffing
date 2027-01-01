@@ -38,7 +38,7 @@ export function useViewed() {
   // a file. Refetch confirms our optimistic update against the authoritative
   // state so a file marked viewed in another window is reflected here too.
   useEffect(() => {
-    return subscribeLive('viewed', (data) => {
+    const unsubViewed = subscribeLive('viewed', (data) => {
       const list = parseViewedList(data)
       if (list) {
         void queryClient.cancelQueries({ queryKey: VIEWED_KEY }, { revert: false })
@@ -47,6 +47,13 @@ export function useViewed() {
         queryClient.invalidateQueries({ queryKey: VIEWED_KEY })
       }
     })
+    const unsubPrSession = subscribeLive('pr-session', () => {
+      queryClient.invalidateQueries({ queryKey: VIEWED_KEY })
+    })
+    return () => {
+      unsubViewed()
+      unsubPrSession()
+    }
   }, [queryClient])
 
   // Keep optimistic intents separate from confirmed data. An earlier failure

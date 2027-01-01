@@ -37,10 +37,33 @@ export function Popover({
   initialFocus,
 }: PopoverProps) {
   return (
-    <BasePopover.Root open={open} onOpenChange={onOpenChange}>
+    <BasePopover.Root
+      open={open}
+      onOpenChange={(next, eventDetails) => {
+        if (!next) {
+          const modalOpen = Boolean(document.querySelector('.ui-modal-popup[data-open]'))
+          if (modalOpen) {
+            eventDetails?.cancel?.()
+            eventDetails?.allowPropagation?.()
+            return
+          }
+          if (eventDetails?.reason === 'escape-key' && eventDetails.event?.defaultPrevented) {
+            eventDetails.cancel()
+            return
+          }
+        }
+        onOpenChange?.(next, eventDetails)
+      }}
+    >
       <BasePopover.Trigger render={trigger} />
       <BasePopover.Portal>
-        <BasePopover.Positioner className="ui-popover-positioner" side={side} align={align} sideOffset={8}>
+        <BasePopover.Positioner
+          className="ui-popover-positioner"
+          side={side}
+          align={align}
+          sideOffset={8}
+          collisionPadding={8}
+        >
           <BasePopover.Popup
             className={`ui-popover ${className ?? ''}`}
             aria-label={ariaLabel}

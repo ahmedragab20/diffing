@@ -184,4 +184,33 @@ describe('syncFindHighlights', () => {
     expect(row.classList.contains(FIND_HIT_CURRENT_CLASS)).toBe(false)
     expect(span.classList.contains(FIND_HIT_TEXT_CLASS)).toBe(false)
   })
+
+  it('clears stale token highlights when the query changes on a row that remains a hit', () => {
+    const card = document.createElement('div')
+    card.id = 'file-src/a.ts'
+    const row = document.createElement('div')
+    row.setAttribute('data-line', '1')
+    row.setAttribute('data-line-type', 'addition')
+    const first = document.createElement('span')
+    first.textContent = 'foo'
+    const second = document.createElement('span')
+    second.textContent = 'bar'
+    row.append(first, second)
+    card.appendChild(row)
+    document.body.appendChild(card)
+
+    const hits = [hit(1, 'additions', 'foobar')]
+    syncFindHighlights(card, hits, 0, 'foo')
+    expect(first.classList.contains(FIND_HIT_TEXT_CLASS)).toBe(true)
+    expect(second.classList.contains(FIND_HIT_TEXT_CLASS)).toBe(false)
+    expect(row.dataset.findQuery).toBe('foo')
+
+    syncFindHighlights(card, hits, 0, 'bar')
+    expect(first.classList.contains(FIND_HIT_TEXT_CLASS)).toBe(false)
+    expect(second.classList.contains(FIND_HIT_TEXT_CLASS)).toBe(true)
+    expect(row.dataset.findQuery).toBe('bar')
+
+    clearFindHighlights(card)
+    expect(row.dataset.findQuery).toBeUndefined()
+  })
 })

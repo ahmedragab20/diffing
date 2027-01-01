@@ -224,6 +224,75 @@ describe("usePrCommits", () => {
     await waitFor(() => expect(result.current.patch).toBe("recovered"));
   });
 
+  it("reports listFetching and diffFetching (and loading flags) during retries", async () => {
+    let listAttempts = 0;
+    let diffAttempts = 0;
+    let resolveListRetry!: (response: Response) => void;
+    let resolveDiffRetry!: (response: Response) => void;
+    const fetchMock = vi.fn().mockImplementation((url: string) => {
+      if (url === "/api/ui-state") return json({});
+      if (url.includes("/diff")) {
+        diffAttempts += 1;
+        if (diffAttempts === 1)
+          return Promise.resolve(json({ error: "diff down" }, { status: 502 }));
+        return new Promise<Response>((resolve) => {
+          resolveDiffRetry = resolve;
+        });
+      }
+      listAttempts += 1;
+      if (listAttempts === 1)
+        return Promise.resolve(json({ error: "list down" }, { status: 502 }));
+      return new Promise<Response>((resolve) => {
+        resolveListRetry = resolve;
+      });
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    const client = new QueryClient({
+      defaultOptions: { queries: { retry: false, gcTime: 0 } },
+    });
+    const { result } = renderHook(() => usePrCommits(session), {
+      wrapper: wrapperFor(client),
+    });
+
+    await waitFor(() => expect(result.current.listError).toBeInstanceOf(Error));
+    expect(result.current.listFetching).toBe(false);
+    expect(result.current.listLoading).toBe(false);
+
+    let listRetryPromise!: Promise<unknown>;
+    act(() => {
+      listRetryPromise = result.current.retryList();
+    });
+    await waitFor(() => expect(result.current.listFetching).toBe(true));
+    expect(result.current.listLoading).toBe(true);
+
+    await act(async () => {
+      resolveListRetry(json(commitList));
+      await listRetryPromise;
+    });
+    await waitFor(() => expect(result.current.commits).toHaveLength(2));
+    expect(result.current.listFetching).toBe(false);
+
+    act(() => result.current.select(commitA.sha));
+    await waitFor(() => expect(result.current.diffError).toBeInstanceOf(Error));
+    expect(result.current.diffFetching).toBe(false);
+
+    let diffRetryPromise!: Promise<unknown>;
+    act(() => {
+      diffRetryPromise = result.current.retryDiff();
+    });
+    await waitFor(() => expect(result.current.diffFetching).toBe(true));
+    expect(result.current.diffLoading).toBe(true);
+
+    await act(async () => {
+      resolveDiffRetry(
+        json({ headSha: session.headSha, sha: commitA.sha, patch: "ok" }),
+      );
+      await diffRetryPromise;
+    });
+    await waitFor(() => expect(result.current.patch).toBe("ok"));
+    expect(result.current.diffFetching).toBe(false);
+  });
+
   it("keeps viewed files separate per commit and restores persisted progress", async () => {
     await seedUiState({
       [`diffing-pr-commit-progress:${session.url}`]: JSON.stringify({

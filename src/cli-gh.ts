@@ -6,6 +6,7 @@ import { formatComments } from './lib/comment-format.js'
 import type { ReviewComment } from './lib/types.js'
 import type { PrSession } from './lib/pr-session.js'
 import type { PrOverviewPayload } from './lib/pr-agent-format.js'
+import { parsePrRef } from './lib/github.js'
 
 /**
  * `diffing gh …` — the headless / port-agnostic surface for the PR review
@@ -111,6 +112,11 @@ async function ghStatus(): Promise<number> {
   if (res.status === 404) {
     console.error('No active PR session. Start one with `diffing "gh pr <ref>"`.')
     return EXIT_NOT_FOUND
+  }
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}))
+    console.error((err as any).error ?? res.statusText)
+    return 1
   }
   const s = (await res.json()) as PrSession & { prMode: boolean }
   if (!s.prMode) {
@@ -233,6 +239,31 @@ async function ghReviews(args: string[]): Promise<number> {
   return EXIT_OK
 }
 
+function doesOverviewMatchRef(
+  overview: PrOverviewPayload,
+  ref: string,
+): boolean {
+  const trimmed = ref.trim()
+  if (overview.ref === trimmed) return true
+  try {
+    const parsed = parsePrRef(trimmed, {
+      owner: overview.owner,
+      repo: overview.repo,
+      host: overview.host,
+    })
+    const overviewHost = (overview.host ?? 'github.com').toLowerCase()
+    const parsedHost = (parsed.host ?? 'github.com').toLowerCase()
+    return (
+      overviewHost === parsedHost &&
+      overview.owner.toLowerCase() === parsed.owner.toLowerCase() &&
+      overview.repo.toLowerCase() === parsed.repo.toLowerCase() &&
+      overview.pullNumber === parsed.pullNumber
+    )
+  } catch {
+    return false
+  }
+}
+
 async function ghPrFetch(args: string[]): Promise<number> {
   const { values, positionals } = parseArgs({
     args,
@@ -247,10 +278,29 @@ async function ghPrFetch(args: string[]): Promise<number> {
     return EXIT_USAGE
   }
   const base = baseUrl()
-  // Prefer refresh so in-progress draft comments are preserved. Fall back to
-  // init only when no session is active (refresh 404s).
-  let res = await apiFetch(`${base}/api/gh/pr/refresh`, { method: 'POST' })
-  if (res.status === 404) {
+  // Check the active session first: refresh only when it matches <ref>, so
+  // fetching a different PR initializes that PR instead of refreshing the old one.
+  const currentOverview = await apiFetch(`${base}/api/gh/overview`)
+  let shouldRefresh = false
+  if (currentOverview.ok) {
+    const overview = (await currentOverview.json()) as PrOverviewPayload & {
+      prMode?: boolean
+    }
+    if (overview.prMode && doesOverviewMatchRef(overview, ref)) {
+      shouldRefresh = true
+    }
+  }
+  let res: Response
+  if (shouldRefresh) {
+    res = await apiFetch(`${base}/api/gh/pr/refresh`, { method: 'POST' })
+    if (res.status === 404) {
+      res = await apiFetch(`${base}/api/gh/pr/init`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ ref }),
+      })
+    }
+  } else {
     res = await apiFetch(`${base}/api/gh/pr/init`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -291,6 +341,11 @@ async function ghPrListComments(): Promise<number> {
   if (res.status === 404) {
     console.error('No active PR session.')
     return EXIT_NOT_FOUND
+  }
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}))
+    console.error((err as any).error ?? res.statusText)
+    return 1
   }
   const comments = (await res.json()) as ReviewComment[]
   // Re-use the local review XML format so the output is consistent across modes.
@@ -337,7 +392,14 @@ async function ghPrReview(args: string[]): Promise<number> {
   })
   if (!res.ok) {
     const err = await res.json().catch(() => ({}))
-    console.error(`Failed to submit review: ${(err as any).error ?? res.statusText}`)
+    const error = (err as any).error ?? res.statusText
+    if (values.json) {
+      process.stdout.write(
+        JSON.stringify({ ok: false, error, status: res.status }, null, 2) + '\n',
+      )
+    } else {
+      console.error(`Failed to submit review: ${error}`)
+    }
     return 1
   }
   const result = (await res.json()) as {
@@ -350,6 +412,7 @@ async function ghPrReview(args: string[]): Promise<number> {
   }
   if (values.json) {
     process.stdout.write(JSON.stringify(result, null, 2) + '\n')
+    return result.ok ? EXIT_OK : 1
   } else if (result.ok) {
     if (result.dryRun) {
       console.log('Dry run OK — payload would have been accepted by GitHub.')

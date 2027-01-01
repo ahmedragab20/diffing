@@ -42,6 +42,9 @@ class MockCommentStore implements CommentStore {
   async update() {
     return null;
   }
+  async updateAnchors() {
+    return { updated: 0, skipped: 0 };
+  }
   async resolveAllOpen() {
     return 0;
   }

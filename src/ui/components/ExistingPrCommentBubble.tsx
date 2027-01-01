@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { MessageCircle, AlertTriangle, CheckCircle2, CornerUpLeft, Pencil, RotateCcw, Trash2, UserRound } from 'lucide-react'
 import type { PrExistingComment, PrExistingReply } from '../../lib/pr-session'
 import { Markdown } from './Markdown'
@@ -29,6 +29,7 @@ export function ExistingPrCommentBubble({ comment, lineContent, onReply, onEdit,
   const [editing, setEditing] = useState(false)
   const [editBody, setEditBody] = useState(comment.body)
   const [busy, setBusy] = useState(false)
+  const busyRef = useRef(false)
   const [deleteConfirming, setDeleteConfirming] = useState(false)
   const [applyConfirming, setApplyConfirming] = useState(false)
   const [failedAvatarUrl, setFailedAvatarUrl] = useState<string | null>(null)
@@ -51,7 +52,8 @@ export function ExistingPrCommentBubble({ comment, lineContent, onReply, onEdit,
 
   const handleSendReply = async () => {
     const trimmed = replyBody.trim()
-    if (!trimmed || !onReply) return
+    if (!trimmed || !onReply || busyRef.current) return
+    busyRef.current = true
     setSending(true)
     setError(null)
     try {
@@ -62,11 +64,14 @@ export function ExistingPrCommentBubble({ comment, lineContent, onReply, onEdit,
     } catch (err: any) {
       setError(err?.message ?? 'Failed to reply')
     } finally {
+      busyRef.current = false
       setSending(false)
     }
   }
 
   const run = async (action: () => Promise<void>) => {
+    if (busyRef.current) return
+    busyRef.current = true
     setBusy(true)
     setError(null)
     try {
@@ -75,13 +80,14 @@ export function ExistingPrCommentBubble({ comment, lineContent, onReply, onEdit,
       setError(err?.message ?? 'GitHub update failed')
       throw err
     } finally {
+      busyRef.current = false
       setBusy(false)
     }
   }
 
   const saveEdit = async () => {
     const body = editBody.trim()
-    if (!body || !onEdit) return
+    if (!body || !onEdit || busyRef.current) return
     try {
       await run(() => onEdit(comment.id, body))
       setEditing(false)
@@ -149,7 +155,7 @@ export function ExistingPrCommentBubble({ comment, lineContent, onReply, onEdit,
             </button>
           )}
           {onEdit && comment.viewerDidAuthor !== false && (
-            <button type="button" className="file-diff-icon-btn" disabled={busy} onClick={() => setEditing(true)} title="Edit on GitHub" aria-label="Edit GitHub comment">
+            <button type="button" className="file-diff-icon-btn" disabled={busy} onClick={() => { setError(null); setEditing(true) }} title="Edit on GitHub" aria-label="Edit GitHub comment">
               <Pencil size={12} />
             </button>
           )}
@@ -172,9 +178,30 @@ export function ExistingPrCommentBubble({ comment, lineContent, onReply, onEdit,
       </div>
       {editing ? (
         <div className="pr-existing-edit-form">
-          <textarea value={editBody} onChange={(event) => setEditBody(event.target.value)} rows={3} aria-label="Edit GitHub comment body" />
+          <textarea
+            value={editBody}
+            onChange={(event) => setEditBody(event.target.value)}
+            onKeyDown={(e) => {
+              if (e.nativeEvent.isComposing || e.nativeEvent.keyCode === 229) return
+              if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) {
+                e.preventDefault()
+                e.stopPropagation()
+                if (!busyRef.current && editBody.trim()) void saveEdit()
+              } else if (e.key === 'Escape') {
+                if (busyRef.current) return
+                e.preventDefault()
+                e.stopPropagation()
+                e.nativeEvent.stopImmediatePropagation?.()
+                setEditing(false)
+                setEditBody(comment.body)
+                setError(null)
+              }
+            }}
+            rows={3}
+            aria-label="Edit GitHub comment body"
+          />
           <div className="pr-existing-reply-form-actions">
-            <button type="button" className="btn btn-sm" disabled={busy} onClick={() => { setEditing(false); setEditBody(comment.body) }}>Cancel</button>
+            <button type="button" className="btn btn-sm" disabled={busy} onClick={() => { setEditing(false); setEditBody(comment.body); setError(null) }}>Cancel</button>
             <button type="button" className="btn btn-sm btn-primary" disabled={busy || !editBody.trim()} onClick={() => { void saveEdit() }}>{busy ? 'Saving…' : 'Save on GitHub'}</button>
           </div>
         </div>
@@ -193,7 +220,10 @@ export function ExistingPrCommentBubble({ comment, lineContent, onReply, onEdit,
                     type="button"
                     className="btn btn-sm"
                     disabled={busy}
-                    onClick={() => setApplyConfirming(true)}
+                    onClick={() => {
+                      setError(null)
+                      setApplyConfirming(true)
+                    }}
                   >
                     Apply
                   </button>
@@ -248,6 +278,22 @@ export function ExistingPrCommentBubble({ comment, lineContent, onReply, onEdit,
               <textarea
                 value={replyBody}
                 onChange={(e) => setReplyBody(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.nativeEvent.isComposing || e.nativeEvent.keyCode === 229) return
+                  if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) {
+                    e.preventDefault()
+                    e.stopPropagation()
+                    if (!busyRef.current && replyBody.trim()) void handleSendReply()
+                  } else if (e.key === 'Escape') {
+                    if (busyRef.current) return
+                    e.preventDefault()
+                    e.stopPropagation()
+                    e.nativeEvent.stopImmediatePropagation?.()
+                    setReplying(false)
+                    setReplyBody('')
+                    setError(null)
+                  }
+                }}
                 rows={3}
                 placeholder="Reply to this thread on GitHub…"
                 aria-label="Reply body"
@@ -325,7 +371,10 @@ export function ExistingPrCommentBubble({ comment, lineContent, onReply, onEdit,
             // keep dialog open
           }
         }}
-        onCancel={() => setApplyConfirming(false)}
+        onCancel={() => {
+          setApplyConfirming(false)
+          setError(null)
+        }}
       />
     </div>
   )
@@ -352,6 +401,7 @@ function ExistingReplyRow({
   const [editing, setEditing] = useState(false)
   const [body, setBody] = useState(reply.body)
   const [busy, setBusy] = useState(false)
+  const busyRef = useRef(false)
   const [error, setError] = useState<string | null>(null)
   const [deleteConfirming, setDeleteConfirming] = useState(false)
 
@@ -360,7 +410,8 @@ function ExistingReplyRow({
   }, [reply.body, editing])
 
   const save = async () => {
-    if (!onEdit || !body.trim()) return
+    if (!onEdit || !body.trim() || busyRef.current) return
+    busyRef.current = true
     setBusy(true)
     setError(null)
     try {
@@ -369,12 +420,14 @@ function ExistingReplyRow({
     } catch (err: any) {
       setError(err?.message ?? 'Failed to edit reply')
     } finally {
+      busyRef.current = false
       setBusy(false)
     }
   }
 
   const remove = async () => {
-    if (!onDelete) return
+    if (!onDelete || busyRef.current) return
+    busyRef.current = true
     setBusy(true)
     setError(null)
     try {
@@ -383,6 +436,7 @@ function ExistingReplyRow({
     } catch (err: any) {
       setError(err?.message ?? 'Failed to delete reply')
     } finally {
+      busyRef.current = false
       setBusy(false)
     }
   }
@@ -393,15 +447,36 @@ function ExistingReplyRow({
         <span className="pr-existing-bubble-author">@{reply.author?.login ?? 'unknown'}</span>
         <span className="pr-existing-bubble-date">{new Date(reply.createdAt).toLocaleString()}</span>
         <span className="pr-existing-bubble-actions">
-          {onEdit && reply.viewerDidAuthor !== false && <button type="button" className="file-diff-icon-btn" disabled={busy} onClick={() => setEditing(true)} aria-label="Edit GitHub reply"><Pencil size={11} /></button>}
+          {onEdit && reply.viewerDidAuthor !== false && <button type="button" className="file-diff-icon-btn" disabled={busy} onClick={() => { setError(null); setEditing(true) }} aria-label="Edit GitHub reply"><Pencil size={11} /></button>}
           {onDelete && reply.viewerDidAuthor !== false && <button type="button" className="file-diff-icon-btn danger" disabled={busy} onClick={() => { setError(null); setDeleteConfirming(true) }} aria-label="Delete GitHub reply"><Trash2 size={11} /></button>}
         </span>
       </div>
       {editing ? (
         <div className="pr-existing-edit-form is-reply">
-          <textarea value={body} onChange={(event) => setBody(event.target.value)} rows={3} aria-label="Edit GitHub reply body" />
+          <textarea
+            value={body}
+            onChange={(event) => setBody(event.target.value)}
+            onKeyDown={(e) => {
+              if (e.nativeEvent.isComposing || e.nativeEvent.keyCode === 229) return
+              if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) {
+                e.preventDefault()
+                e.stopPropagation()
+                if (!busyRef.current && body.trim()) void save()
+              } else if (e.key === 'Escape') {
+                if (busyRef.current) return
+                e.preventDefault()
+                e.stopPropagation()
+                e.nativeEvent.stopImmediatePropagation?.()
+                setEditing(false)
+                setBody(reply.body)
+                setError(null)
+              }
+            }}
+            rows={3}
+            aria-label="Edit GitHub reply body"
+          />
           <div className="pr-existing-reply-form-actions">
-            <button type="button" className="btn btn-sm" disabled={busy} onClick={() => { setEditing(false); setBody(reply.body) }}>Cancel</button>
+            <button type="button" className="btn btn-sm" disabled={busy} onClick={() => { setEditing(false); setBody(reply.body); setError(null) }}>Cancel</button>
             <button type="button" className="btn btn-sm btn-primary" disabled={busy || !body.trim()} onClick={() => { void save() }}>{busy ? 'Saving…' : 'Save'}</button>
           </div>
         </div>

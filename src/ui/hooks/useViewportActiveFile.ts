@@ -15,15 +15,20 @@ export function useViewportActiveFileTracking(
   onActiveFileChange: (path: string) => void,
   explicitSelectionRef: React.MutableRefObject<number>,
   options: ViewportActiveFileOptions = {},
+  enabled = true,
 ) {
   const active = useRef(activeFile);
   active.current = activeFile;
   const onChange = useRef(onActiveFileChange);
   onChange.current = onActiveFileChange;
   const lastMouse = useRef(0);
+  const lastExplicitStamp = useRef(0);
+  const stickyLocked = useRef(false);
+  const settledScrollY = useRef<number | null>(null);
   const suppressMs = options.explicitSuppressMs ?? 250;
 
   useEffect(() => {
+    if (!enabled) return;
     const paths = new Set(files.map((file) => file.name));
     const cards = new Map<string, HTMLElement>();
     for (const path of paths) {
@@ -41,11 +46,36 @@ export function useViewportActiveFileTracking(
     const detect = () => {
       raf = 0;
       if (isTypingInFocus()) return;
-      if (
-        Date.now() - explicitSelectionRef.current < suppressMs ||
-        Date.now() - lastMouse.current < suppressMs
-      )
-        return;
+      if (Date.now() - lastMouse.current < suppressMs) return;
+      const currentY = window.scrollY ?? window.pageYOffset ?? 0;
+      const stamp = explicitSelectionRef.current;
+      if (stamp === 0) {
+        lastExplicitStamp.current = 0;
+        stickyLocked.current = false;
+        settledScrollY.current = null;
+      } else {
+        if (stamp !== lastExplicitStamp.current) {
+          lastExplicitStamp.current = stamp;
+          stickyLocked.current = true;
+          settledScrollY.current = currentY;
+        }
+        if (Date.now() - stamp < suppressMs) {
+          // Track the resting scroll position while J/K/tree-click settles.
+          settledScrollY.current = currentY;
+          return;
+        }
+        if (stickyLocked.current) {
+          if (
+            settledScrollY.current !== null &&
+            Math.abs(currentY - settledScrollY.current) > 24
+          ) {
+            stickyLocked.current = false;
+            settledScrollY.current = null;
+          } else {
+            return;
+          }
+        }
+      }
       const height =
         window.innerHeight || document.documentElement.clientHeight;
       let best: string | undefined;
@@ -101,5 +131,5 @@ export function useViewportActiveFileTracking(
       window.removeEventListener("resize", schedule);
       document.removeEventListener("mouseover", hover);
     };
-  }, [files, explicitSelectionRef, suppressMs]);
+  }, [files, explicitSelectionRef, suppressMs, enabled]);
 }

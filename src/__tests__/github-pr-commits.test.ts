@@ -147,12 +147,34 @@ describe("fetchPrCommits", () => {
       .mockResolvedValueOnce({
         stdout: JSON.stringify({ head: { sha: headSha }, commits: 251 }),
       })
-      .mockResolvedValueOnce({ stdout: JSON.stringify([commits]) });
+      .mockResolvedValueOnce({ stdout: JSON.stringify([commits]) })
+      .mockResolvedValueOnce({
+        stdout: JSON.stringify({ head: { sha: headSha }, commits: 251 }),
+      });
 
     const result = await fetchPrCommits(resolved, headSha);
     expect(result.total).toBe(251);
     expect(result.commits).toHaveLength(250);
     expect(result.complete).toBe(false);
+    expect(execFileAsync).toHaveBeenCalledTimes(3);
+  });
+
+  it("detects force-push drift when pr.commits exceeds 250", async () => {
+    const commits = Array.from({ length: 250 }, (_, index) =>
+      commit((index + 1).toString(16).padStart(40, "0"))
+    );
+    execFileAsync
+      .mockResolvedValueOnce({
+        stdout: JSON.stringify({ head: { sha: headSha }, commits: 260 }),
+      })
+      .mockResolvedValueOnce({ stdout: JSON.stringify([commits]) })
+      .mockResolvedValueOnce({
+        stdout: JSON.stringify({ head: { sha: "f".repeat(40) }, commits: 260 }),
+      });
+
+    await expect(fetchPrCommits(resolved, headSha)).rejects.toBeInstanceOf(
+      PrCommitsChangedError
+    );
   });
 
   it("rejects a changed head and malformed GitHub responses", async () => {
@@ -190,6 +212,38 @@ describe("fetchPrCommitDiff", () => {
       ],
       expect.objectContaining({ timeout: 45_000 })
     );
+  });
+
+  it("falls back to JSON commit files when GitHub returns HTTP 406", async () => {
+    execFileAsync
+      .mockRejectedValueOnce(
+        Object.assign(new Error("HTTP 406: diff too large"), {
+          stderr: "HTTP 406: PullRequest.diff too_large",
+        })
+      )
+      .mockResolvedValueOnce({
+        stdout: JSON.stringify({
+          files: [
+            {
+              filename: "src/big file.ts",
+              status: "modified",
+              patch: "@@ -1 +1 @@\n-a\n+b",
+            },
+            {
+              filename: "src/new.ts",
+              previous_filename: "src/old.ts",
+              status: "renamed",
+              changes: 0,
+              patch: null,
+            },
+          ],
+        }),
+      });
+
+    const diff = await fetchPrCommitDiff(resolved, firstSha);
+    expect(diff).toContain("diff --git a/src/big file.ts b/src/big file.ts");
+    expect(diff).toContain("similarity index 100%\nrename from src/old.ts\nrename to src/new.ts");
+    expect(diff).not.toContain("Binary files");
   });
 
   it("rejects invalid responses and propagates gh failures", async () => {

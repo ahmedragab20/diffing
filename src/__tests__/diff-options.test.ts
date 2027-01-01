@@ -1,6 +1,6 @@
 // @vitest-environment node
 import { describe, expect, it } from 'vitest'
-import { buildTuiGitDiffArgs, DEFAULTS, intoShowMode, parseDiffOptions, buildGitDiffArgs } from '../lib/diff-options.js'
+import { buildDiffModifierArgs, buildTuiGitDiffArgs, DEFAULTS, intoShowMode, parseDiffOptions, buildGitDiffArgs } from '../lib/diff-options.js'
 import { diffScopeKey } from '../lib/server-lock.js'
 
 function withStdoutTty<T>(isTTY: boolean, run: () => T): T {
@@ -136,6 +136,101 @@ describe('parseDiffOptions -- separator revisions', () => {
     expect(opts.port).toBe(8080)
     expect(opts.revisions).toEqual(['main'])
     expect(opts.pathspecs).toEqual(['src/'])
+  })
+
+  it('keeps revision when revision and pathspec share the same name', () => {
+    const opts = parseDiffOptions(['main', '--', 'main'])
+    expect(opts.revisions).toEqual(['main'])
+    expect(opts.pathspecs).toEqual(['main'])
+  })
+
+  it('stops preprocessing optional-value flags at --', () => {
+    const opts = parseDiffOptions(['--', '-M', '--stat', 'file.ts'])
+    expect(opts.findRenames).toBeUndefined()
+    expect(opts.outputFormat).toBeUndefined()
+    expect(opts.pathspecs).toEqual(['-M', '--stat', 'file.ts'])
+    expect(opts.revisions).toEqual([])
+  })
+})
+
+describe('buildDiffModifierArgs and staged-only isolation', () => {
+  it('isolates staged mode from unstaged and untracked changes', () => {
+    for (const flag of ['--staged', '--cached']) {
+      const opts = parseDiffOptions([flag])
+      expect(opts.staged).toBe(true)
+      expect(opts.includeUnstaged).toBe(false)
+      expect(opts.includeUntracked).toBe(false)
+    }
+  })
+
+  it('forwards modifier flags while excluding revisions, pathspecs, and staging/conflict flags', () => {
+    const opts = parseDiffOptions([
+      '--staged',
+      '--merge',
+      '--base',
+      '--ours',
+      '--theirs',
+      '-w',
+      '-b',
+      '--ignore-blank-lines',
+      '--ignore-cr-at-eol',
+      '-U10',
+      '--inter-hunk-context=3',
+      '-W',
+      '--diff-algorithm=patience',
+      '--no-indent-heuristic',
+      '--anchored=marker',
+      '-M60',
+      '-C',
+      '--find-copies-harder',
+      '-B75',
+      '--no-renames',
+      '--full-index',
+      '--text',
+      '--binary',
+      '--ita-visible',
+      '--ignore-submodules=dirty',
+      'main..feature',
+      '--',
+      'src/',
+    ])
+    const modifiers = buildDiffModifierArgs(opts)
+    expect(modifiers).toEqual([
+      '--diff-algorithm=patience',
+      '--no-indent-heuristic',
+      '--anchored=marker',
+      '--ignore-space-change',
+      '--ignore-all-space',
+      '--ignore-blank-lines',
+      '--ignore-cr-at-eol',
+      '--unified=10',
+      '--inter-hunk-context=3',
+      '--function-context',
+      '-C',
+      '--find-copies-harder',
+      '-M60',
+      '-B75',
+      '--no-renames',
+      '--binary',
+      '--full-index',
+      '--text',
+      '--ita-visible',
+      '--ignore-submodules=dirty',
+    ])
+    expect(modifiers).not.toContain('--staged')
+    expect(modifiers).not.toContain('--merge')
+    expect(modifiers).not.toContain('--base')
+    expect(modifiers).not.toContain('--ours')
+    expect(modifiers).not.toContain('--theirs')
+    expect(modifiers).not.toContain('main..feature')
+    expect(modifiers).not.toContain('src/')
+  })
+
+  it('routes --word-diff to terminal mode outside TUI', () => {
+    const opts = withStdoutTty(true, () => parseDiffOptions(['--word-diff=plain'], 'web'))
+    expect(opts.outputMode).toBe('terminal')
+    const explicitWeb = withStdoutTty(true, () => parseDiffOptions(['--web', '--word-diff=color'], 'web'))
+    expect(explicitWeb.outputMode).toBe('terminal')
   })
 })
 

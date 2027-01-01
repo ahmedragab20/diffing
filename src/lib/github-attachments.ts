@@ -219,7 +219,7 @@ function contentsWriteHint(message: string): string {
 }
 
 async function createGhApiCaller(resolved: ResolvedPr): Promise<{ caller: ApiCaller; authSource: 'gh' | 'token' } | { error: string }> {
-  const gh = await detectGhCli()
+  const gh = await detectGhCli(resolved.host)
   if (gh.available && gh.authenticated) {
     const caller: ApiCaller = async (method, path, body) => {
       const args = [
@@ -250,7 +250,15 @@ async function createGhApiCaller(resolved: ResolvedPr): Promise<{ caller: ApiCal
         } catch {
           // ignore
         }
-        const status = typeof err?.code === 'number' ? err.code : 500
+        const httpMatch = /\bHTTP\s+(\d{3})\b/i.exec(`${stderr}\n${stdout}`)
+        const status =
+          typeof json?.status === 'number'
+            ? json.status
+            : httpMatch
+              ? Number(httpMatch[1])
+              : typeof err?.code === 'number' && err.code >= 400
+                ? err.code
+                : 500
         return {
           ok: false,
           status,
@@ -389,51 +397,80 @@ export async function rewriteLocalAttachmentsInBodies(
   // GET git/ref/<name-without-refs-prefix>
   const refSuffix = refName.replace(/^refs\//, '')
   const existing = await caller('GET', `${repoPath}/git/ref/${refSuffix}`)
-  const parents: string[] =
-    existing.ok && existing.json?.object?.sha ? [existing.json.object.sha as string] : []
-
-  const commitRes = await caller('POST', `${repoPath}/git/commits`, {
-    message: `diffing: attach review images for PR #${resolved.pullNumber}`,
-    tree: treeRes.json.sha,
-    parents,
-  })
-  if (!commitRes.ok || !commitRes.json?.sha) {
+  let currentParents: string[]
+  if (existing.ok && existing.json?.object?.sha) {
+    currentParents = [existing.json.object.sha as string]
+  } else if (
+    existing.status === 404 ||
+    /\b(?:HTTP\s+404|not found)\b/i.test(existing.text)
+  ) {
+    currentParents = []
+  } else {
     return {
       bodies,
       urlMap: {},
       uploaded: 0,
       dryRun,
-      error: contentsWriteHint(commitRes.text || 'Failed to create attachment commit'),
+      error: contentsWriteHint(existing.text || `Failed to read ${refName}`),
     }
   }
-  const commitSha = commitRes.json.sha as string
 
-  if (parents.length === 0) {
-    const createRef = await caller('POST', `${repoPath}/git/refs`, {
-      ref: refName,
-      sha: commitSha,
+  let commitSha = ''
+  const maxCasAttempts = 3
+  for (let attempt = 0; attempt < maxCasAttempts; attempt++) {
+    const commitRes = await caller('POST', `${repoPath}/git/commits`, {
+      message: `diffing: attach review images for PR #${resolved.pullNumber}`,
+      tree: treeRes.json.sha,
+      parents: currentParents,
     })
-    if (!createRef.ok) {
+    if (!commitRes.ok || !commitRes.json?.sha) {
       return {
         bodies,
         urlMap: {},
         uploaded: 0,
         dryRun,
-        error: contentsWriteHint(createRef.text || `Failed to create ${refName}`),
+        error: contentsWriteHint(commitRes.text || 'Failed to create attachment commit'),
       }
     }
-  } else {
-    const updateRef = await caller('PATCH', `${repoPath}/git/refs/${refSuffix}`, {
-      sha: commitSha,
-      force: false,
-    })
-    if (!updateRef.ok) {
+    commitSha = commitRes.json.sha as string
+
+    const refRes =
+      currentParents.length === 0
+        ? await caller('POST', `${repoPath}/git/refs`, {
+            ref: refName,
+            sha: commitSha,
+          })
+        : await caller('PATCH', `${repoPath}/git/refs/${refSuffix}`, {
+            sha: commitSha,
+            force: false,
+          })
+    if (refRes.ok) break
+
+    const isConflict =
+      refRes.status === 422 ||
+      /already exists|not a fast forward|cannot lock ref|\b422\b/i.test(refRes.text)
+    if (!isConflict || attempt === maxCasAttempts - 1) {
       return {
         bodies,
         urlMap: {},
         uploaded: 0,
         dryRun,
-        error: contentsWriteHint(updateRef.text || `Failed to update ${refName}`),
+        error: contentsWriteHint(
+          refRes.text ||
+            `Failed to ${currentParents.length === 0 ? 'create' : 'update'} ${refName}`,
+        ),
+      }
+    }
+    const refreshed = await caller('GET', `${repoPath}/git/ref/${refSuffix}`)
+    if (refreshed.ok && refreshed.json?.object?.sha) {
+      currentParents = [refreshed.json.object.sha as string]
+    } else {
+      return {
+        bodies,
+        urlMap: {},
+        uploaded: 0,
+        dryRun,
+        error: contentsWriteHint(refreshed.text || `Failed to re-read ${refName}`),
       }
     }
   }

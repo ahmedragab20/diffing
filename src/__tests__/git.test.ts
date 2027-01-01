@@ -62,6 +62,9 @@ describe("git", () => {
 
   beforeEach(async () => {
     vi.clearAllMocks();
+    mockExecFileSync.mockReset();
+    mockExecFile.mockReset();
+    mockReadFileSync.mockReset();
     mockNativeRead.mockReset();
     const { _resetRepoRootCache } = await import("../lib/git.js");
     _resetRepoRootCache();
@@ -159,8 +162,13 @@ describe("git", () => {
   });
 
   describe("getCustomGitDiff", () => {
-    it("forwards args with DIFF_FLAGS", async () => {
-      mockExecFileSync.mockReturnValue("output");
+    it("forwards args with DIFF_FLAGS and repo cwd", async () => {
+      mockExecFileSync.mockImplementation((_cmd, args) => {
+        if (args?.[0] === "rev-parse" && args?.[1] === "--show-toplevel") {
+          return "/repo\n";
+        }
+        return "output";
+      });
       const { getCustomGitDiff } = await import("../lib/git.js");
       const result = getCustomGitDiff(["HEAD~3", "--", "*.ts"]);
       expect(result).toBe("output");
@@ -175,16 +183,20 @@ describe("git", () => {
           "--",
           "*.ts",
         ],
-        { encoding: "utf-8", maxBuffer: 50 * 1024 * 1024 },
+        { cwd: "/repo", encoding: "utf-8", maxBuffer: 50 * 1024 * 1024 },
       );
     });
   });
 
   describe("getGitDiff", () => {
     it("returns unstaged + staged when both enabled", async () => {
-      mockExecFileSync
-        .mockReturnValueOnce("unstaged\n")
-        .mockReturnValueOnce("staged\n");
+      mockExecFileSync.mockImplementation((_cmd, args) => {
+        if (args?.[0] === "rev-parse" && args?.[1] === "--show-toplevel") {
+          return "/repo\n";
+        }
+        if (args?.includes("--staged")) return "staged\n";
+        return "unstaged\n";
+      });
       const { getGitDiff } = await import("../lib/git.js");
       expect(getGitDiff({ staged: true, untracked: false })).toBe(
         "unstaged\n\nstaged\n",
@@ -192,17 +204,130 @@ describe("git", () => {
     });
 
     it("skips empty staged section", async () => {
-      mockExecFileSync
-        .mockReturnValueOnce("unstaged\n")
-        .mockReturnValueOnce("");
+      mockExecFileSync.mockImplementation((_cmd, args) => {
+        if (args?.[0] === "rev-parse" && args?.[1] === "--show-toplevel") {
+          return "/repo\n";
+        }
+        if (args?.includes("--staged")) return "";
+        return "unstaged\n";
+      });
       const { getGitDiff } = await import("../lib/git.js");
       expect(getGitDiff({ staged: true, untracked: false })).toBe("unstaged\n");
     });
 
     it("returns only unstaged with no options", async () => {
-      mockExecFileSync.mockReturnValueOnce("unstaged diff");
+      mockExecFileSync.mockImplementation((_cmd, args) => {
+        if (args?.[0] === "rev-parse" && args?.[1] === "--show-toplevel") {
+          return "/repo\n";
+        }
+        return "unstaged diff";
+      });
       const { getGitDiff } = await import("../lib/git.js");
       expect(getGitDiff()).toBe("unstaged diff");
+    });
+
+    it("skips unstaged diff when unstaged is false and forwards modifierArgs", async () => {
+      mockExecFileSync.mockImplementation((_cmd, args) => {
+        if (args?.[0] === "rev-parse" && args?.[1] === "--show-toplevel") {
+          return "/repo\n";
+        }
+        return "staged-only\n";
+      });
+      const { getGitDiff } = await import("../lib/git.js");
+      expect(
+        getGitDiff({
+          unstaged: false,
+          staged: true,
+          modifierArgs: ["--ignore-all-space", "--unified=5"],
+        }),
+      ).toBe("staged-only\n");
+      const diffCalls = mockExecFileSync.mock.calls.filter(
+        (call) => call[1]?.[0] === "diff",
+      );
+      expect(diffCalls).toHaveLength(1);
+      expect(diffCalls[0][1]).toEqual([
+        "diff",
+        "--no-ext-diff",
+        "--no-textconv",
+        "--no-color",
+        "--staged",
+        "--ignore-all-space",
+        "--unified=5",
+      ]);
+      expect(diffCalls[0][2]).toMatchObject({ cwd: "/repo" });
+    });
+  });
+
+  describe("getGitDir and linked worktree metadata", () => {
+    it("resolves --absolute-git-dir with repo cwd and invalidates metadata on loose ref change", async () => {
+      mockExecFileSync.mockImplementation((_cmd, args) => {
+        if (args?.[0] === "rev-parse" && args?.[1] === "--show-toplevel") {
+          return "/worktree\n";
+        }
+        if (args?.[0] === "rev-parse" && args?.[1] === "--absolute-git-dir") {
+          return "/main/.git/worktrees/wt1\n";
+        }
+        if (args?.[0] === "rev-parse" && args?.[1] === "--abbrev-ref") {
+          return "feature/wt\n";
+        }
+        return "";
+      });
+      let refCommit = "aaa";
+      mockReadFileSync.mockImplementation((p: string) => {
+        if (p === "/main/.git/worktrees/wt1/HEAD") return "ref: refs/heads/feature/wt\n";
+        if (p === "/main/.git/worktrees/wt1/refs/heads/feature/wt") return `${refCommit}\n`;
+        throw new Error(`unexpected read: ${p}`);
+      });
+      const { getGitDir, getRepoMetadata, _resetRepoRootCache } = await import("../lib/git.js");
+      expect(getGitDir()).toBe("/main/.git/worktrees/wt1");
+      expect(getRepoMetadata()).toEqual({ repoName: "worktree", branch: "feature/wt" });
+      expect(getRepoMetadata()).toEqual({ repoName: "worktree", branch: "feature/wt" });
+      const abbrevCalls = () =>
+        mockExecFileSync.mock.calls.filter((call) => call[1]?.[1] === "--abbrev-ref").length;
+      expect(abbrevCalls()).toBe(1);
+      // Updating the loose ref invalidates cachedRepoMetadata.
+      refCommit = "bbb";
+      getRepoMetadata();
+      expect(abbrevCalls()).toBe(2);
+      _resetRepoRootCache();
+    });
+
+    it("skips metadata caching when git dir lookup fails", async () => {
+      let branch = "branch-a";
+      mockExecFileSync.mockImplementation((_cmd, args) => {
+        if (args?.[0] === "rev-parse" && args?.[1] === "--show-toplevel") {
+          return "/repo\n";
+        }
+        if (args?.[0] === "rev-parse" && args?.[1] === "--absolute-git-dir") {
+          throw new Error("no git dir");
+        }
+        if (args?.[0] === "rev-parse" && args?.[1] === "--abbrev-ref") {
+          return `${branch}\n`;
+        }
+        return "";
+      });
+      const { getRepoMetadata } = await import("../lib/git.js");
+      expect(getRepoMetadata().branch).toBe("branch-a");
+      branch = "branch-b";
+      expect(getRepoMetadata().branch).toBe("branch-b");
+    });
+
+    it("reads MERGE_HEAD from getGitDir() for linked worktrees", async () => {
+      mockExecFileSync.mockImplementation((_cmd, args) => {
+        if (args?.[0] === "rev-parse" && args?.[1] === "--show-toplevel") {
+          return "/worktree\n";
+        }
+        if (args?.[0] === "rev-parse" && args?.[1] === "--absolute-git-dir") {
+          return "/main/.git/worktrees/wt1\n";
+        }
+        return "";
+      });
+      mockReadFileSync.mockImplementation((p: string) => {
+        if (p === "/main/.git/worktrees/wt1/MERGE_HEAD") return "deadbeef\n";
+        throw new Error("missing");
+      });
+      const { getMergeStatus } = await import("../lib/git.js");
+      expect(getMergeStatus()).toEqual({ inMerge: true, conflicts: [] });
     });
   });
 
@@ -257,6 +382,33 @@ describe("git", () => {
       });
       const { getTabSizeForFilesAsync } = await import("../lib/git.js");
       expect(await getTabSizeForFilesAsync(["src/index.ts"])).toEqual({});
+    });
+
+    it("does not cache transient NativeFsError failures and supports clearTabSizeCache", async () => {
+      mockExecFileSync.mockReturnValue("/repo\n");
+      mockIsSafePath.mockReturnValue(true);
+      const { NativeFsError } = await import("../lib/native-fs.js");
+      mockNativeRead.mockRejectedValueOnce(new NativeFsError("unavailable"));
+      const { getTabSizeForFilesAsync, clearTabSizeCache } = await import("../lib/git.js");
+      expect(await getTabSizeForFilesAsync(["src/index.ts"])).toEqual({});
+
+      mockNativeRead.mockResolvedValue({
+        bytes: Buffer.from("[*]\ntab_width = 2\n"),
+        sha256: "a".repeat(64),
+      });
+      mockParseFromFilesSync.mockReturnValue({ tab_width: 2 });
+      expect(await getTabSizeForFilesAsync(["src/index.ts"])).toEqual({
+        "src/index.ts": 2,
+      });
+
+      mockParseFromFilesSync.mockReturnValue({ tab_width: 4 });
+      expect(await getTabSizeForFilesAsync(["src/index.ts"])).toEqual({
+        "src/index.ts": 2,
+      });
+      clearTabSizeCache();
+      expect(await getTabSizeForFilesAsync(["src/index.ts"])).toEqual({
+        "src/index.ts": 4,
+      });
     });
   });
 
@@ -439,13 +591,42 @@ describe("git", () => {
       const { getGitDiffAsync } = await import("../lib/git.js");
       await expect(getGitDiffAsync()).rejects.toThrow("diff failed");
     });
+
+    it("supports unstaged: false and forwards modifierArgs to staged diff", async () => {
+      mockExecFileSync.mockReturnValue("/repo\n");
+      installGitExec({ diff: "should-not-run\n", staged: "staged-patch\n" });
+      const { getGitDiffAsync } = await import("../lib/git.js");
+      const result = await getGitDiffAsync({
+        unstaged: false,
+        staged: true,
+        untracked: false,
+        modifierArgs: ["-w", "--unified=8"],
+      });
+      expect(result.patch).toBe("staged-patch\n");
+      expect(result.layers).toEqual([{ kind: "staged", patch: "staged-patch\n" }]);
+      expect(mockExecFile).toHaveBeenCalledTimes(1);
+      expect(mockExecFile.mock.calls[0][1]).toEqual([
+        "diff",
+        "--no-ext-diff",
+        "--no-textconv",
+        "--no-color",
+        "--staged",
+        "-w",
+        "--unified=8",
+      ]);
+      expect(mockExecFile.mock.calls[0][2]).toMatchObject({ cwd: "/repo" });
+    });
   });
 
   describe("listRepoFiles", () => {
     it("splits tracked and untracked paths on NUL", async () => {
-      mockExecFileSync
-        .mockReturnValueOnce("a.ts\0foo\nbar.ts\0")
-        .mockReturnValueOnce("new.ts\0");
+      mockExecFileSync.mockImplementation((_cmd, args) => {
+        if (args?.[0] === "rev-parse" && args?.[1] === "--show-toplevel") {
+          return "/repo\n";
+        }
+        if (args?.includes("--others")) return "new.ts\0";
+        return "a.ts\0foo\nbar.ts\0";
+      });
       const { listRepoFiles } = await import("../lib/git.js");
       expect(listRepoFiles()).toEqual(["a.ts", "foo\nbar.ts", "new.ts"]);
     });
@@ -581,6 +762,66 @@ describe("git", () => {
       const { getFileContent } = await import("../lib/git.js");
       expect(await getFileContent("newfile.ts", "old")).toBeNull();
     });
+
+    it("resolves git merge-base for three-dot ranges on old version", async () => {
+      mockIsSafePath.mockReturnValue(true);
+      mockExecFileSync.mockReturnValue("/repo\n");
+      const baseSha = "abcdef0123456789abcdef0123456789abcdef01";
+      mockExecFile
+        .mockImplementationOnce((_cmd, _args, _opts, cb: any) => {
+          cb(null, { stdout: `${baseSha}\n`, stderr: "" });
+        })
+        .mockImplementationOnce((_cmd, _args, _opts, cb: BufferExecCallback) => {
+          cb(null, { stdout: Buffer.from("base-content"), stderr: Buffer.alloc(0) });
+        });
+      const { getFileContent } = await import("../lib/git.js");
+      expect(
+        await getFileContent("src/a.ts", "old", { revisions: ["main...feature"] }),
+      ).toEqual(Buffer.from("base-content"));
+      expect(mockExecFile.mock.calls[0][1]).toEqual(["merge-base", "main", "feature"]);
+      expect(mockExecFile.mock.calls[1][1]).toEqual([
+        "show",
+        "--no-textconv",
+        `${baseSha}:src/a.ts`,
+      ]);
+    });
+
+    it("uses scope.revision for per-commit showMode lookups", async () => {
+      mockIsSafePath.mockReturnValue(true);
+      mockExecFileSync.mockReturnValue("/repo\n");
+      mockExecFile
+        .mockImplementationOnce((_cmd, _args, _opts, cb: BufferExecCallback) => {
+          cb(null, { stdout: Buffer.from("before"), stderr: Buffer.alloc(0) });
+        })
+        .mockImplementationOnce((_cmd, _args, _opts, cb: BufferExecCallback) => {
+          cb(null, { stdout: Buffer.from("after"), stderr: Buffer.alloc(0) });
+        });
+      const { getFileContent } = await import("../lib/git.js");
+      const scope = { showMode: true, showRevspecs: ["main..HEAD"], revision: "deadbeef" };
+      expect(await getFileContent("src/a.ts", "old", scope)).toEqual(Buffer.from("before"));
+      expect(await getFileContent("src/a.ts", "new", scope)).toEqual(Buffer.from("after"));
+      expect(mockExecFile.mock.calls[0][1]).toEqual(["show", "--no-textconv", "deadbeef^:src/a.ts"]);
+      expect(mockExecFile.mock.calls[1][1]).toEqual(["show", "--no-textconv", "deadbeef:src/a.ts"]);
+    });
+
+    it("rejects flag-like scope.revision values before invoking git show", async () => {
+      mockIsSafePath.mockReturnValue(true);
+      mockExecFileSync.mockReturnValue("/repo\n");
+      const { getFileContent } = await import("../lib/git.js");
+      await expect(
+        getFileContent("src/a.ts", "new", {
+          showMode: true,
+          revision: "--output=/tmp/pwn",
+        }),
+      ).rejects.toMatchObject({ code: "invalid-request" });
+      await expect(
+        getFileContent("src/a.ts", "new", {
+          showMode: true,
+          revision: "--format=INJECTED",
+        }),
+      ).rejects.toMatchObject({ code: "invalid-request" });
+      expect(mockExecFile).not.toHaveBeenCalled();
+    });
   });
 
   describe("getProjectStorageDir", () => {
@@ -614,12 +855,22 @@ describe("git", () => {
   });
 
   describe("getFilePatch — source-byte line handling", () => {
+    function mockUntrackedFile(file: string) {
+      mockExecFileSync.mockImplementation((_cmd, args) => {
+        if (args?.[0] === "rev-parse" && args?.[1] === "--show-toplevel") {
+          return "/repo\n";
+        }
+        if (args?.[0] === "diff") return "";
+        if (args?.[0] === "ls-files" && args?.includes("--others")) {
+          return `${file}\0`;
+        }
+        return "";
+      });
+    }
 
     it("preserves CRLF bytes in the added payload", async () => {
       mockIsSafePath.mockReturnValue(true);
-      mockExecFileSync
-        .mockReturnValueOnce("") // `git diff` -> no output (untracked)
-        .mockReturnValueOnce("/repo\n"); // getRepoRoot inside the untracked branch
+      mockUntrackedFile("new-windows-file.ts");
       mockNativeRead.mockResolvedValue({
         bytes: Buffer.from("line one\r\nline two\r\nline three\r\n"),
         sha256: "a".repeat(64),
@@ -634,7 +885,7 @@ describe("git", () => {
 
     it("handles plain LF file unchanged", async () => {
       mockIsSafePath.mockReturnValue(true);
-      mockExecFileSync.mockReturnValueOnce("").mockReturnValueOnce("/repo\n");
+      mockUntrackedFile("posix-file.ts");
       mockNativeRead.mockResolvedValue({
         bytes: Buffer.from("a\nb\nc\n"),
         sha256: "a".repeat(64),
@@ -649,7 +900,7 @@ describe("git", () => {
 
     it("handles legacy CR-only line endings", async () => {
       mockIsSafePath.mockReturnValue(true);
-      mockExecFileSync.mockReturnValueOnce("").mockReturnValueOnce("/repo\n");
+      mockUntrackedFile("classic-mac.txt");
       mockNativeRead.mockResolvedValue({
         bytes: Buffer.from("foo\rbar\rbaz"),
         sha256: "a".repeat(64),
@@ -664,7 +915,7 @@ describe("git", () => {
 
     it("handles mixed CRLF/LF in one file", async () => {
       mockIsSafePath.mockReturnValue(true);
-      mockExecFileSync.mockReturnValueOnce("").mockReturnValueOnce("/repo\n");
+      mockUntrackedFile("mixed.txt");
       mockNativeRead.mockResolvedValue({
         bytes: Buffer.from("win\r\nposix\nmac\r\n"),
         sha256: "a".repeat(64),
@@ -675,6 +926,141 @@ describe("git", () => {
       expect(patch).toContain("@@ -0,0 +1,3 @@");
       expect(patch).toContain("+win\r\n+posix\n+mac\r\n");
       expect(patch).not.toContain("+\n");
+    });
+
+    it("does not synthesize an untracked patch for a tracked/staged file", async () => {
+      mockIsSafePath.mockReturnValue(true);
+      mockExecFileSync.mockImplementation((_cmd, args) => {
+        if (args?.[0] === "rev-parse" && args?.[1] === "--show-toplevel") {
+          return "/repo\n";
+        }
+        return "";
+      });
+      const { getFilePatch } = await import("../lib/git.js");
+      expect(await getFilePatch("staged.ts")).toBe("");
+      expect(mockNativeRead).not.toHaveBeenCalled();
+    });
+  });
+
+  describe("revertHunk", () => {
+    it("strips diffing-content-sha256 header lines before git apply --reverse", async () => {
+      mockIsSafePath.mockReturnValue(true);
+      const patchWithFingerprint = [
+        "diff --git a/new.ts b/new.ts",
+        "new file mode 100644",
+        `diffing-content-sha256 ${"a".repeat(64)}`,
+        "--- /dev/null",
+        "+++ b/new.ts",
+        "@@ -0,0 +1,1 @@",
+        "+hello",
+      ].join("\n");
+      mockExecFileSync.mockImplementation((_cmd, args) => {
+        if (args?.[0] === "rev-parse" && args?.[1] === "--show-toplevel") {
+          return "/repo\n";
+        }
+        if (args?.[0] === "diff") return patchWithFingerprint;
+        return "";
+      });
+      const { revertHunk } = await import("../lib/git.js");
+      await revertHunk("new.ts", 0);
+      const applyCall = mockExecFileSync.mock.calls.find(
+        (call) => call[1]?.[0] === "apply",
+      );
+      expect(applyCall).toBeDefined();
+      expect(applyCall![1]).toEqual(["apply", "--reverse", "-"]);
+      expect(applyCall![2].cwd).toBe("/repo");
+      expect(applyCall![2].input).not.toContain("diffing-content-sha256");
+      expect(applyCall![2].input).toContain("@@ -0,0 +1,1 @@");
+    });
+  });
+
+  describe("getHunkHistory", () => {
+    it("parses porcelain blame (including repeated commits) and NUL-delimited log with pipes", async () => {
+      mockIsSafePath.mockReturnValue(true);
+      const sha = "1".repeat(40);
+      mockExecFileSync.mockImplementation((_cmd, args) => {
+        if (args?.[0] === "rev-parse" && args?.[1] === "--show-toplevel") {
+          return "/repo\n";
+        }
+        if (args?.[0] === "blame") {
+          return [
+            `${sha} 1 1 2`,
+            "author Alice Dev",
+            "author-time 1700000000",
+            "author-tz +0000",
+            "summary fix | edge case",
+            "filename renamed.ts",
+            "\tline one",
+            `${sha} 2 2`,
+            "\tline two",
+          ].join("\n");
+        }
+        if (args?.[0] === "log") {
+          return "abc1234\u0000Alice Dev\u00002023-11-14\u0000feat | pipe in subject\n";
+        }
+        return "";
+      });
+      const { getHunkHistory } = await import("../lib/git.js");
+      const history = getHunkHistory("src/file.ts", 1, 2, "abc123");
+      expect(history.blame).toEqual([
+        {
+          commit: sha,
+          author: "Alice Dev",
+          date: "2023-11-14",
+          line: 1,
+          content: "line one",
+          summary: "fix | edge case",
+        },
+        {
+          commit: sha,
+          author: "Alice Dev",
+          date: "2023-11-14",
+          line: 2,
+          content: "line two",
+          summary: "fix | edge case",
+        },
+      ]);
+      expect(history.recentCommits).toEqual([
+        {
+          hash: "abc1234",
+          author: "Alice Dev",
+          date: "2023-11-14",
+          summary: "feat | pipe in subject",
+        },
+      ]);
+      const blameCall = mockExecFileSync.mock.calls.find((c) => c[1]?.[0] === "blame");
+      const logCall = mockExecFileSync.mock.calls.find((c) => c[1]?.[0] === "log");
+      expect(blameCall![1]).toContain("--porcelain");
+      expect(blameCall![2]).toMatchObject({ cwd: "/repo" });
+      expect(logCall![1]).toEqual([
+        "log",
+        "-n",
+        "5",
+        "--date=format:%Y-%m-%d",
+        "--format=%h%x00%an%x00%ad%x00%s",
+        "abc123",
+        "--",
+        "src/file.ts",
+      ]);
+      expect(logCall![2]).toMatchObject({ cwd: "/repo" });
+    });
+  });
+
+  describe("getShowDiff merge flags", () => {
+    it("passes -m --first-parent to git log", async () => {
+      mockExecFileSync.mockReturnValue("/repo\n");
+      mockExecFile
+        .mockImplementationOnce((_cmd, _args, _opts, cb: any) => {
+          cb(null, { stdout: `${"1".repeat(40)}\n`, stderr: "" });
+        })
+        .mockImplementationOnce((_cmd, _args, _opts, cb: any) => {
+          cb(null, { stdout: "", stderr: "" });
+        });
+      const { getShowDiff } = await import("../lib/git.js");
+      await getShowDiff(["HEAD"]);
+      expect(mockExecFile.mock.calls[1][1]).toContain("-m");
+      expect(mockExecFile.mock.calls[1][1]).toContain("--first-parent");
+      expect(mockExecFile.mock.calls[1][2]).toMatchObject({ cwd: "/repo" });
     });
   });
 

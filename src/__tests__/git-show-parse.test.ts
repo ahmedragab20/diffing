@@ -199,4 +199,20 @@ describe('parseGitShowRaw', () => {
     const commits = parseGitShowRaw(raw)
     expect(commits[0].authorDate).toBe('2023-11-15T03:43:20+05:30')
   })
+
+  it('parses SHA-256 (64-hex) commit SHAs', () => {
+    const sha256 = 'a'.repeat(64)
+    const parent256 = 'b'.repeat(64)
+    const raw = [
+      ...commitHeader(sha256, [parent256]),
+      ...commitMessage('SHA-256 commit'),
+      SAMPLE_PATCH,
+    ].join('\n')
+
+    const commits = parseGitShowRaw(raw)
+    expect(commits).toHaveLength(1)
+    expect(commits[0].sha).toBe(sha256)
+    expect(commits[0].shortSha).toBe('aaaaaaa')
+    expect(commits[0].parents).toEqual([parent256])
+  })
 })

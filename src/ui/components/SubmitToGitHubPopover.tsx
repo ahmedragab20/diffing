@@ -1,4 +1,4 @@
-import { useState, useMemo, useRef, useEffect } from "react";
+import { useState, useMemo, useRef, useEffect, useCallback } from "react";
 import {
   GitPullRequest,
   Pencil,
@@ -30,9 +30,12 @@ import {
 interface SubmitToGitHubPopoverProps {
   session: PrSession;
   comments: ReviewComment[];
-  onEditComment: (id: string, body: string) => void;
-  onDeleteComment: (id: string) => void;
+  onEditComment: (id: string, body: string) => void | Promise<unknown>;
+  onDeleteComment: (id: string) => void | Promise<unknown>;
   onSubmitted?: (result: SubmitPrReviewResult) => void;
+  /** Optional controlled open state for shortcut-driven toggles. */
+  open?: boolean;
+  onOpenChange?: (open: boolean) => void;
 }
 
 /**
@@ -46,14 +49,37 @@ export function SubmitToGitHubPopover({
   onEditComment,
   onDeleteComment,
   onSubmitted,
+  open: openProp,
+  onOpenChange,
 }: SubmitToGitHubPopoverProps) {
   const { haptic, sound } = useFeedback();
   const submitMutation = useSubmitPrReview();
-  const [open, setOpen] = useState(false);
+  const submitMutationResetRef = useRef(submitMutation.reset);
+  submitMutationResetRef.current = submitMutation.reset;
+  const [localOpen, setLocalOpen] = useState(false);
+  const open = openProp ?? localOpen;
+  const setOpen = useCallback(
+    (next: boolean) => {
+      setLocalOpen(next);
+      onOpenChange?.(next);
+    },
+    [onOpenChange],
+  );
   const [verdict, setVerdict] = useState<PrDecision | null>(
     session.reviewDecision ?? null,
   );
   const [general, setGeneral] = useState(session.reviewBody ?? "");
+  const [partialFailureMsg, setPartialFailureMsg] = useState<string | null>(
+    null,
+  );
+  const approveRef = useRef<HTMLButtonElement>(null);
+  const submittingRef = useRef(false);
+  const dirtyDraftRef = useRef(false);
+  const draftRef = useRef({ body: general, decision: verdict });
+  draftRef.current = { body: general, decision: verdict };
+  const timerRef = useRef<number | null>(null);
+  const draftAbortRef = useRef<AbortController | null>(null);
+  const wasOpenRef = useRef(open);
   const {
     popoverStyle,
     activePreset,
@@ -64,6 +90,107 @@ export function SubmitToGitHubPopover({
     handleOpenChange,
     panelRef,
   } = useSubmitPanelSize();
+
+  const clearDraftTimer = useCallback(() => {
+    if (timerRef.current !== null) {
+      window.clearTimeout(timerRef.current);
+      timerRef.current = null;
+    }
+  }, []);
+
+  const abortPendingDraftSave = useCallback(() => {
+    clearDraftTimer();
+    if (draftAbortRef.current) {
+      draftAbortRef.current.abort();
+      draftAbortRef.current = null;
+    }
+  }, [clearDraftTimer]);
+
+  const flushDraft = useCallback(
+    (keepalive = false) => {
+      clearDraftTimer();
+      if (!dirtyDraftRef.current) return;
+      if (draftAbortRef.current) {
+        draftAbortRef.current.abort();
+        draftAbortRef.current = null;
+      }
+      const payload = draftRef.current;
+      dirtyDraftRef.current = false;
+      const controller = keepalive ? null : new AbortController();
+      if (controller) draftAbortRef.current = controller;
+      void fetch("/api/gh/pr-session/review-draft", {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+        keepalive,
+        signal: controller?.signal,
+      })
+        .then((res) => {
+          if (draftAbortRef.current === controller) draftAbortRef.current = null;
+          if (!res.ok && !keepalive) dirtyDraftRef.current = true;
+        })
+        .catch((err) => {
+          if (draftAbortRef.current === controller) draftAbortRef.current = null;
+          if ((err as { name?: string } | null)?.name === "AbortError") return;
+          if (!keepalive) dirtyDraftRef.current = true;
+        });
+    },
+    [clearDraftTimer],
+  );
+
+  // Sync draft fields from the server session when not actively dirty.
+  useEffect(() => {
+    if (dirtyDraftRef.current) return;
+    setVerdict(session.reviewDecision ?? null);
+    setGeneral(session.reviewBody ?? "");
+  }, [session.reviewDecision, session.reviewBody]);
+
+  // Debounce draft saves while the popover is open and dirty.
+  useEffect(() => {
+    if (!open || !dirtyDraftRef.current) return;
+    clearDraftTimer();
+    timerRef.current = window.setTimeout(() => {
+      flushDraft(false);
+    }, 400);
+    return clearDraftTimer;
+  }, [general, verdict, open, clearDraftTimer, flushDraft]);
+
+  // Reset stale errors on open/close and flush any pending draft when closing.
+  useEffect(() => {
+    if (wasOpenRef.current !== open) {
+      submitMutationResetRef.current?.();
+      setPartialFailureMsg(null);
+    }
+    if (wasOpenRef.current && !open) {
+      flushDraft(true);
+    }
+    wasOpenRef.current = open;
+  }, [open, flushDraft]);
+
+  // Abort pending non-keepalive saves and flush on pagehide / unmount.
+  useEffect(() => {
+    const onPageHide = () => flushDraft(true);
+    window.addEventListener("pagehide", onPageHide);
+    return () => {
+      window.removeEventListener("pagehide", onPageHide);
+      abortPendingDraftSave();
+      flushDraft(true);
+    };
+  }, [abortPendingDraftSave, flushDraft]);
+
+  const handleVerdictChange = (next: PrDecision) => {
+    dirtyDraftRef.current = true;
+    submitMutation.reset?.();
+    setPartialFailureMsg(null);
+    setVerdict(next);
+  };
+
+  const handleGeneralChange = (next: string) => {
+    dirtyDraftRef.current = true;
+    submitMutation.reset?.();
+    setPartialFailureMsg(null);
+    setGeneral(next);
+  };
 
   const pendingReview = (session.existingReviews ?? []).find(
     (review) => review.state === "PENDING",
@@ -81,20 +208,11 @@ export function SubmitToGitHubPopover({
   const alreadySubmitted =
     !!session.submittedAt || session.publication?.state === "confirmed";
 
-  useEffect(() => {
-    if (!open) return;
-    const timer = window.setTimeout(() => {
-      void fetch("/api/gh/pr-session/review-draft", {
-        method: "PUT",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ body: general, decision: verdict }),
-      });
-    }, 400);
-    return () => window.clearTimeout(timer);
-  }, [general, verdict, open]);
-
   const handleSubmit = async () => {
-    if (!verdict) return;
+    if (!verdict || submittingRef.current || submitMutation.isPending) return;
+    submittingRef.current = true;
+    abortPendingDraftSave();
+    setPartialFailureMsg(null);
     haptic("heavy");
     sound("send");
     try {
@@ -104,20 +222,39 @@ export function SubmitToGitHubPopover({
         pendingReviewId: pendingReview?.id,
       });
       onSubmitted?.(result);
+      if (result.dryRun || (result.failedComments ?? 0) > 0) {
+        if ((result.failedComments ?? 0) > 0) {
+          setPartialFailureMsg(
+            `${result.failedComments} inline comment${result.failedComments === 1 ? "" : "s"} failed to publish. Your draft has been kept so you can retry.`,
+          );
+        }
+        return;
+      }
+      abortPendingDraftSave();
+      dirtyDraftRef.current = false;
       setGeneral("");
       setVerdict(null);
       setOpen(false);
     } catch {
       // surfaced via submitMutation.error
+    } finally {
+      submittingRef.current = false;
     }
   };
 
   return (
     <Popover
       open={open}
-      onOpenChange={(next, details) => handleOpenChange(next, details, setOpen)}
+      onOpenChange={(next, details) => {
+        if (!next && document.querySelector('[role="alertdialog"]')) {
+          details?.cancel?.();
+          return;
+        }
+        handleOpenChange(next, details, setOpen);
+      }}
       ariaLabel="Submit your review to GitHub"
       className="submit-to-github-popover"
+      initialFocus={approveRef}
       trigger={
         <button
           className="btn btn-primary btn-sm send-review-btn"
@@ -149,7 +286,6 @@ export function SubmitToGitHubPopover({
           role="separator"
           aria-orientation="vertical"
           aria-label="Resize submit panel width"
-          tabIndex={0}
         />
         <div className="srp-head">
           <GitPullRequest size={15} aria-hidden="true" />
@@ -206,7 +342,7 @@ export function SubmitToGitHubPopover({
             role="radiogroup"
             aria-label="Verdict"
           >
-            {VERDICT_OPTIONS.map((opt) => {
+            {VERDICT_OPTIONS.map((opt, optIndex) => {
               const Icon = opt.icon;
               const selected = verdict === opt.value;
               return (
@@ -215,8 +351,9 @@ export function SubmitToGitHubPopover({
                   type="button"
                   role="radio"
                   aria-checked={selected}
+                  ref={optIndex === 0 ? approveRef : undefined}
                   className={`plan-verdict-option ${opt.className} ${selected ? "plan-verdict-option-selected" : ""}`}
-                  onClick={() => setVerdict(opt.value)}
+                  onClick={() => handleVerdictChange(opt.value)}
                 >
                   <span className="plan-verdict-icon">
                     <Icon size={15} aria-hidden="true" />
@@ -267,12 +404,16 @@ export function SubmitToGitHubPopover({
             <MarkdownField
               id="srp-gh-general-input"
               value={general}
-              onChange={setGeneral}
+              onChange={handleGeneralChange}
               textareaClassName="srp-general-input"
               placeholder="Add an overall note for the PR that applies to the whole review…"
               rows={3}
               ariaLabel="Overall PR review comment"
-              onSubmitShortcut={handleSubmit}
+              onSubmitShortcut={() => {
+                if (!submittingRef.current && !submitMutation.isPending && verdict) {
+                  void handleSubmit();
+                }
+              }}
             />
           </div>
 
@@ -281,6 +422,13 @@ export function SubmitToGitHubPopover({
               A pending GitHub review (#{pendingReview.id}) will receive these
               drafts instead of creating a new review.
             </p>
+          )}
+
+          {partialFailureMsg && (
+            <div className="srp-error" role="alert">
+              <AlertCircle size={13} />
+              <span>{partialFailureMsg}</span>
+            </div>
           )}
 
           {submitMutation.isError && (
@@ -317,14 +465,12 @@ export function SubmitToGitHubPopover({
           role="separator"
           aria-orientation="horizontal"
           aria-label="Resize submit panel"
-          tabIndex={0}
         />
         <div
           className="srp-resize-handle-corner"
           onPointerDown={startCornerResize}
           role="separator"
           aria-label="Resize submit panel width and height"
-          tabIndex={0}
         />
       </div>
     </Popover>
@@ -375,12 +521,22 @@ function CommentRow({
   onDelete,
 }: {
   comment: ReviewComment;
-  onEdit: (id: string, body: string) => void;
-  onDelete: (id: string) => void;
+  onEdit: (id: string, body: string) => void | Promise<unknown>;
+  onDelete: (id: string) => void | Promise<unknown>;
 }) {
   const [editing, setEditing] = useState(false);
   const [draft, setDraft] = useState(comment.body);
+  const [saving, setSaving] = useState(false);
+  const [deleting, setDeleting] = useState(false);
+  const [editError, setEditError] = useState<string | null>(null);
+  const [deleteError, setDeleteError] = useState<string | null>(null);
+  const savingRef = useRef(false);
+  const deletingRef = useRef(false);
   const ref = useRef<HTMLTextAreaElement>(null);
+
+  useEffect(() => {
+    if (!editing) setDraft(comment.body);
+  }, [comment.body, editing]);
 
   useEffect(() => {
     if (editing) {
@@ -397,10 +553,45 @@ function CommentRow({
         : `:${comment.lineNumber}`
       : " · file";
 
-  const save = () => {
+  const save = async () => {
+    if (savingRef.current) return;
     const trimmed = draft.trim();
-    if (trimmed && trimmed !== comment.body) onEdit(comment.id, trimmed);
-    setEditing(false);
+    if (!trimmed || trimmed === comment.body) {
+      setEditError(null);
+      setEditing(false);
+      return;
+    }
+    savingRef.current = true;
+    setSaving(true);
+    setEditError(null);
+    try {
+      await onEdit(comment.id, trimmed);
+      setEditing(false);
+    } catch (err) {
+      setEditError(
+        err instanceof Error ? err.message : "Could not save comment.",
+      );
+    } finally {
+      savingRef.current = false;
+      setSaving(false);
+    }
+  };
+
+  const handleDelete = async () => {
+    if (deletingRef.current || savingRef.current) return;
+    deletingRef.current = true;
+    setDeleting(true);
+    setDeleteError(null);
+    try {
+      await onDelete(comment.id);
+    } catch (err) {
+      setDeleteError(
+        err instanceof Error ? err.message : "Could not delete comment.",
+      );
+    } finally {
+      deletingRef.current = false;
+      setDeleting(false);
+    }
   };
 
   return (
@@ -416,15 +607,22 @@ function CommentRow({
         <span className="srp-item-actions">
           {editing ? (
             <>
-              <button className="srp-icon-btn" onClick={save} title="Save edit">
+              <button
+                className="srp-icon-btn"
+                onClick={() => void save()}
+                disabled={saving}
+                title="Save edit"
+              >
                 <Check size={13} aria-hidden="true" />
               </button>
               <button
                 className="srp-icon-btn"
                 onClick={() => {
                   setDraft(comment.body);
+                  setEditError(null);
                   setEditing(false);
                 }}
+                disabled={saving}
                 title="Cancel edit"
               >
                 <X size={13} aria-hidden="true" />
@@ -433,7 +631,12 @@ function CommentRow({
           ) : (
             <button
               className="srp-icon-btn"
-              onClick={() => setEditing(true)}
+              onClick={() => {
+                setDraft(comment.body);
+                setEditError(null);
+                setEditing(true);
+              }}
+              disabled={deleting}
               title="Edit comment"
             >
               <Pencil size={13} aria-hidden="true" />
@@ -441,7 +644,8 @@ function CommentRow({
           )}
           <button
             className="srp-icon-btn srp-icon-btn-danger"
-            onClick={() => onDelete(comment.id)}
+            onClick={() => void handleDelete()}
+            disabled={saving || deleting}
             title="Remove from review"
           >
             <Trash2 size={13} aria-hidden="true" />
@@ -456,25 +660,42 @@ function CommentRow({
       )}
 
       {editing ? (
-        <textarea
-          ref={ref}
-          className="srp-item-edit"
-          value={draft}
-          rows={2}
-          onChange={(e) => setDraft(e.target.value)}
-          onKeyDown={(e) => {
-            if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) {
-              e.preventDefault();
-              save();
-            } else if (e.key === "Escape") {
-              e.preventDefault();
-              setDraft(comment.body);
-              setEditing(false);
-            }
-          }}
-        />
+        <>
+          <textarea
+            ref={ref}
+            className="srp-item-edit"
+            value={draft}
+            rows={2}
+            disabled={saving}
+            onChange={(e) => setDraft(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) {
+                e.preventDefault();
+                void save();
+              } else if (e.key === "Escape") {
+                if (savingRef.current) return;
+                e.preventDefault();
+                e.stopPropagation();
+                e.nativeEvent.stopImmediatePropagation?.();
+                setDraft(comment.body);
+                setEditError(null);
+                setEditing(false);
+              }
+            }}
+          />
+          {editError && (
+            <p className="srp-item-error" role="alert">
+              {editError}
+            </p>
+          )}
+        </>
       ) : (
         <p className="srp-item-body">{comment.body}</p>
+      )}
+      {deleteError && (
+        <p className="srp-item-error" role="alert">
+          {deleteError}
+        </p>
       )}
     </li>
   );

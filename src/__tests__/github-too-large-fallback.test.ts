@@ -76,6 +76,8 @@ const EXPECTED_DIFF =
   "-old\n" +
   "+new\n" +
   "diff --git a/src/old.ts b/src/new.ts\n" +
+  "rename from src/old.ts\n" +
+  "rename to src/new.ts\n" +
   "--- a/src/old.ts\n" +
   "+++ b/src/new.ts\n" +
   "@@ -1,2 +1,2 @@\n" +
@@ -245,6 +247,33 @@ describe("fetchPrDiffViaFilesApi", () => {
     expect(result.omittedPatches).toBe(1);
   });
 
+  it("handles pure renames without binary stubs and quotes paths with spaces", async () => {
+    const { assembleFileDiffBlock } = await import("../lib/github.js");
+    const pureRename = assembleFileDiffBlock({
+      filename: "dir/after.ts",
+      previous_filename: "dir/before.ts",
+      status: "renamed",
+      changes: 0,
+      patch: null,
+    });
+    expect(pureRename).toBe(
+      "diff --git a/dir/before.ts b/dir/after.ts\n" +
+        "similarity index 100%\n" +
+        "rename from dir/before.ts\n" +
+        "rename to dir/after.ts",
+    );
+    const spaced = assembleFileDiffBlock({
+      filename: "docs/file b/name.md",
+      status: "modified",
+      patch: "@@ -1 +1 @@\n-old\n+new",
+    });
+    expect(spaced).toContain(
+      'diff --git "a/docs/file b/name.md" "b/docs/file b/name.md"',
+    );
+    expect(spaced).toContain('--- "a/docs/file b/name.md"');
+    expect(spaced).toContain('+++ "b/docs/file b/name.md"');
+  });
+
   it("requests pagination from the files API", async () => {
     await fetchPrDiffViaFilesApi(resolved);
     const calls = await readCallLog();
@@ -314,6 +343,10 @@ describe.each([
   it("returns the files-API-assembled diff when pr diff is too large", async () => {
     const meta = await fetchPrMetadataViaGh(resolved);
     expect(meta.diff).toBe(EXPECTED_DIFF);
+    expect(meta.diffCompleteness).toEqual({
+      listedFiles: 5,
+      omittedPatches: 1,
+    });
   });
 
   it("preserves the pr view metadata through the fallback", async () => {

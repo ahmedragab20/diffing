@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useId, useRef, useState } from 'react'
 import { Markdown } from './Markdown'
 import { useFileMention } from '../hooks/useFileMention'
 import { FileMentionDropdown } from './FileMentionDropdown'
@@ -43,6 +43,7 @@ export function MarkdownField({
   const textareaRef = useRef<HTMLTextAreaElement>(null)
   const previewRef = useRef<HTMLDivElement>(null)
   const mention = useFileMention(value, onChange)
+  const mentionListboxId = useId()
   // Mirror the latest value so an async image upload can patch the placeholder
   // it inserted even after further edits, despite this being a controlled field.
   const valueRef = useRef(value)
@@ -134,16 +135,32 @@ export function MarkdownField({
             rows={rows}
             placeholder={placeholder}
             aria-label={ariaLabel}
+            aria-autocomplete="list"
+            aria-controls={mention.isOpen && mention.results.length > 0 ? mentionListboxId : undefined}
+            aria-expanded={mention.isOpen && mention.results.length > 0 ? true : undefined}
+            aria-activedescendant={
+              mention.isOpen && mention.results[mention.focusedIndex]
+                ? `${mentionListboxId}-option-${mention.focusedIndex}`
+                : undefined
+            }
             onChange={(e) => onChange(e.target.value)}
             onPaste={handlePaste}
             onKeyDown={(e) => {
-              if (mention.handleKeyDown(e)) return
+              if (mention.handleKeyDown(e)) {
+                e.stopPropagation()
+                if (e.key === 'Escape') {
+                  e.nativeEvent.stopImmediatePropagation?.()
+                }
+                return
+              }
               if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) {
                 e.preventDefault()
+                e.stopPropagation()
                 onSubmitShortcut?.()
               }
               if (e.key === 'p' && (e.metaKey || e.ctrlKey) && e.shiftKey) {
                 e.preventDefault()
+                e.stopPropagation()
                 setTab((t) => (t === 'write' ? 'preview' : 'write'))
               }
             }}
@@ -156,6 +173,9 @@ export function MarkdownField({
               cursorTop={mention.cursorTop}
               onSelect={mention.onSelect}
               onHover={mention.setFocusedIndex}
+              anchorEl={mention.textareaEl}
+              listboxId={mentionListboxId}
+              onDismiss={mention.dismiss}
             />
           )}
         </div>

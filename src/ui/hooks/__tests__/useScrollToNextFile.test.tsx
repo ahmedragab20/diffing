@@ -183,7 +183,7 @@ describe('useScrollToNextFile (hook integration)', () => {
         vi.useRealTimers()
     })
 
-    it('calls scrollIntoView on the next-file element with {block:"start", behavior:"smooth"}', () => {
+    it('calls scrollIntoView on the next-file element with {block:"start", behavior:"auto"}', () => {
         const files = [
             file('a.ts'),
             file('b.ts'),
@@ -200,7 +200,7 @@ describe('useScrollToNextFile (hook integration)', () => {
         expect(scrollIntoViewSpy).toHaveBeenCalledTimes(1)
         expect(scrollIntoViewSpy).toHaveBeenCalledWith({
             block: 'start',
-            behavior: 'smooth',
+            behavior: 'auto',
         })
     })
 
@@ -265,10 +265,11 @@ describe('useScrollToNextFile (hook integration)', () => {
         expect(scrollIntoViewSpy).toHaveBeenCalledTimes(3)
     })
 
-    it('skips non-file siblings when finding the next file card', () => {
+    it('skips non-file siblings when falling back to DOM traversal', () => {
         // Replace the default beforeEach layout with one that has non-file
-        // elements (a wrapper div, a banner) between two file cards. The
-        // hook must walk past them and land on the next `file-*` element.
+        // elements (a wrapper div, a banner) between two file cards. When
+        // `files` is empty, the DOM sibling fallback walks past them and lands
+        // on the next `file-*` element.
         document.body.innerHTML = ''
         const a = document.createElement('div')
         a.id = 'file-a.ts'
@@ -280,27 +281,51 @@ describe('useScrollToNextFile (hook integration)', () => {
         b.id = 'file-b.ts'
         document.body.append(a, wrapper, spacer, b)
 
-        // The `files` array is now irrelevant to the lookup — pass a
-        // different order to prove DOM traversal is the source of truth.
-        const files = [file('b.ts'), file('a.ts')]
-        const { result } = renderHook(() => useScrollToNextFile(files))
+        const { result } = renderHook(() => useScrollToNextFile([]))
 
-        // Pass `reduce: false` explicitly because the earlier
-        // "honors prefers-reduced-motion" test mocks `matchMedia` to
-        // return `matches: true`, and that mock persists into this test.
         act(() => {
             result.current('a.ts', { reduce: false })
             vi.advanceTimersByTime(32)
         })
 
         expect(scrollIntoViewSpy).toHaveBeenCalledTimes(1)
-        // The spy was called on the `b` element (next file in the DOM),
-        // not on `wrapper` or `spacer`.
         expect(scrollIntoViewSpy.mock.instances[0]).toBe(b)
         expect(scrollIntoViewSpy).toHaveBeenCalledWith({
             block: 'start',
-            behavior: 'smooth',
+            behavior: 'auto',
         })
+    })
+
+    it('resolves the next file from files even when current was removed by a viewed filter', () => {
+        document.getElementById('file-a.ts')?.remove()
+        const files = [file('a.ts'), file('b.ts')]
+        const { result } = renderHook(() => useScrollToNextFile(files))
+
+        act(() => {
+            result.current('a.ts')
+            vi.advanceTimersByTime(32)
+        })
+
+        expect(scrollIntoViewSpy).toHaveBeenCalledTimes(1)
+        expect(scrollIntoViewSpy.mock.instances[0]).toBe(
+            document.getElementById('file-b.ts'),
+        )
+        expect(scrollIntoViewSpy).toHaveBeenCalledWith({
+            block: 'start',
+            behavior: 'auto',
+        })
+    })
+
+    it('honors the viewport guard when passed', () => {
+        const files = [file('a.ts'), file('b.ts')]
+        const { result } = renderHook(() => useScrollToNextFile(files))
+
+        act(() => {
+            result.current('a.ts', { viewport: OUT_OF_VIEW_BELOW })
+            vi.advanceTimersByTime(32)
+        })
+
+        expect(scrollIntoViewSpy).not.toHaveBeenCalled()
     })
 
     it('no-op when the current file is the last file in the DOM', () => {

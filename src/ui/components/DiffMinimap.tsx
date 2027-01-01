@@ -10,6 +10,8 @@ export interface MinimapSegment {
   /** 0–1 height of this block */
   height: number;
   kind: "add" | "del" | "change";
+  /** Annotation side to jump to (deletions for pure-removal hunks). */
+  side: "additions" | "deletions";
   /** Approximate line number to scroll to (new side preferred) */
   line: number;
   /** 1-based hunk index for labels */
@@ -49,6 +51,8 @@ export function buildMinimapSegments(
     let kind: MinimapSegment["kind"] = "change";
     if (adds > 0 && dels === 0) kind = "add";
     else if (dels > 0 && adds === 0) kind = "del";
+    const side: MinimapSegment["side"] =
+      dels > 0 && adds === 0 ? "deletions" : "additions";
 
     const addStart = h.additionStart || 0;
     const delStart = h.deletionStart || 0;
@@ -65,6 +69,7 @@ export function buildMinimapSegments(
       start,
       height,
       kind,
+      side,
       line,
       index: i + 1,
       additions: adds,
@@ -101,7 +106,11 @@ interface DiffMinimapProps {
   fileDiff: FileDiffMetadata;
   filePath: string;
   /** Called when the user clicks a segment (scroll target). */
-  onJump?: (filePath: string, line: number) => void;
+  onJump?: (
+    filePath: string,
+    line: number,
+    side?: "additions" | "deletions",
+  ) => void;
 }
 
 /**
@@ -132,7 +141,7 @@ export const DiffMinimap = memo(function DiffMinimap({
     (seg: MinimapSegment) => {
       setActive(seg.index);
       if (onJump) {
-        onJump(filePath, seg.line);
+        onJump(filePath, seg.line, seg.side);
         return;
       }
       const card =

@@ -726,18 +726,7 @@ export function indexSlice(
     };
   }
   const file = index.files[fileIndex];
-  if (!file) {
-    return {
-      generation: index.generation,
-      fileIndex,
-      startRow,
-      nextRow: null,
-      totalRows: 0,
-      truncated: false,
-      estimatedBytes: 0,
-      rows: [],
-    };
-  }
+  if (!file) return { error: "file index not found", status: 404 };
 
   const lineBudget = clamp(maxLines, 1, MAX_PAGE_LINES);
   const byteBudget = clamp(maxBytes, 1, MAX_BODY_BYTES);

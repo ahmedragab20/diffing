@@ -2593,6 +2593,7 @@ body {
 .main {
   flex: 1;
   min-width: 0;
+  scrollbar-gutter: stable;
   /* Extra bottom padding so the last file card isn't flush against the
        viewport edge when scrolling through long diffs / commit walks. */
   padding: 12px 16px 64px;
@@ -2605,6 +2606,7 @@ body {
   flex-direction: column;
   gap: 12px;
   width: 100%;
+  scrollbar-gutter: stable;
 }
 
 .file-diff-card {
@@ -2616,13 +2618,20 @@ body {
   transition:
     box-shadow var(--transition-smooth),
     border-color var(--transition-fast);
-  /* Skip layout/paint for cards outside the viewport. With large diffs this
-       means a sidebar resize or scroll only reflows the handful of on-screen
-       cards instead of every line in the document. `auto` lets the browser
-       remember each card's real rendered size, so scrollbar height stays
-       stable once a card has been seen. */
+  /* Do not apply content-visibility: auto to mounted/expanded cards (it snaps
+     scroll position as virtualized rows measure), and avoid contain: layout /
+     paint because fixed overlays (e.g. CodeIntelPopover) render inside cards. */
+  contain: style;
+}
+
+.file-diff-deferred {
   content-visibility: auto;
   contain-intrinsic-size: auto 480px;
+}
+
+[data-pending-comment] {
+  scroll-margin-top: 120px;
+  scroll-margin-bottom: 24px;
 }
 
 .file-diff-card:hover {
@@ -2638,6 +2647,7 @@ body {
 /* A collapsed card is just its header — give the off-screen size estimate a
    tight value so the scrollbar is accurate before the card is first rendered. */
 .file-diff-collapsed {
+  content-visibility: auto;
   contain-intrinsic-size: auto 44px;
 }
 
@@ -7907,9 +7917,9 @@ file-tree,
   display: flex;
   flex-direction: column;
   width: var(--submit-panel-width, 520px);
-  max-width: 90vw;
+  max-width: min(var(--available-width, calc(100vw - 16px)), calc(100vw - 16px));
   height: var(--submit-panel-height, 480px);
-  max-height: min(70vh, 100%);
+  max-height: min(var(--available-height, 85vh), 85vh);
   overflow: hidden;
   min-height: 0;
   position: relative;
@@ -8377,6 +8387,13 @@ file-tree,
 .srp-resize-handle-corner:active::after {
   opacity: 1;
   border-color: var(--border-focus);
+}
+@media (max-width: 640px) {
+  .srp-resize-handle-left,
+  .srp-resize-handle-top,
+  .srp-resize-handle-corner {
+    display: none;
+  }
 }
 .settings-panel {
   gap: var(--space-0-5);
@@ -12586,6 +12603,8 @@ body:has(.vim-status-bar) .plan-float-tray {
   /* File diff cards */
   .file-diff-card {
     border-radius: var(--radius-md);
+  }
+  .file-diff-deferred {
     contain-intrinsic-size: auto 320px;
   }
 

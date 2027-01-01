@@ -1,6 +1,6 @@
 import { fetchSessionApi, sessionApiOrigin } from "./lib/session-fetch.js";
 import { commentApiPath } from "./lib/comment-api.js";
-import { parseArgs } from "node:util";
+import { parseArgs, type ParseArgsConfig } from "node:util";
 import { readFile, mkdir, writeFile, readdir, stat } from "node:fs/promises";
 import { basename, join, resolve as resolvePath } from "node:path";
 import { resolveActiveServerLock } from "./lib/server-lock.js";
@@ -117,6 +117,24 @@ async function tryApiFetch(
 	}
 }
 
+function parseCliArgs<const T extends ParseArgsConfig>(
+	config: T,
+): ReturnType<typeof parseArgs<T>> | null {
+	try {
+		return parseArgs(config);
+	} catch (error: unknown) {
+		const code =
+			error && typeof error === "object" && "code" in error
+				? String((error as { code?: unknown }).code)
+				: "";
+		if (code.startsWith("ERR_PARSE_ARGS_")) {
+			console.error(error instanceof Error ? error.message : String(error));
+			return null;
+		}
+		throw error;
+	}
+}
+
 function parseTimeoutSeconds(
 	raw: string | undefined,
 	flag = "--timeout",
@@ -137,23 +155,30 @@ async function readStdin(): Promise<string> {
 }
 
 async function awaitReview(args: string[]): Promise<number> {
-	const { values } = parseArgs({
+	const parsedArgs = parseCliArgs({
 		args,
 		options: {
 			timeout: { type: "string", short: "t" },
 			since: { type: "string" },
+			"replay-last": { type: "boolean" },
 			model: { type: "string", short: "m" },
 			label: { type: "string" },
 			"agent-id": { type: "string" },
 		},
 		allowPositionals: false,
 	});
+	if (!parsedArgs) return EXIT_USAGE;
+	const { values } = parsedArgs;
 	const timeoutSeconds = parseTimeoutSeconds(
 		values.timeout as string | undefined,
 	);
 	if (timeoutSeconds === null) return EXIT_USAGE;
 	const totalBudgetMs = timeoutSeconds * 1000;
 	const requestedSince = values.since;
+	if (requestedSince !== undefined && values["replay-last"]) {
+		console.error("Cannot combine --since and --replay-last.");
+		return EXIT_USAGE;
+	}
 	if (requestedSince !== undefined &&
 		(!/^\d+$/.test(requestedSince) || !Number.isSafeInteger(Number(requestedSince)))) {
 		console.error("--since must be a non-negative safe integer review round.");
@@ -182,19 +207,10 @@ async function awaitReview(args: string[]): Promise<number> {
 		// Identity is best-effort; await still works without it.
 	}
 
-	// Match MCP: a fresh attachment can collect a review sent while the agent
-	// was parked. Continuing agents pass --since with their last received round.
-	let sinceRound = Number(requestedSince ?? 0);
-	if (requestedSince === undefined) {
-		const statusRes = await tryApiFetch(`${base}/api/review/status`);
-		if (statusRes?.ok) {
-			const status = (await statusRes.json()) as { round?: number };
-			sinceRound = Math.max(0, (status.round ?? 0) - 1);
-		}
-	}
-
+	let unregistered = false;
 	const unregister = async () => {
-		if (!agentId) return;
+		if (!agentId || unregistered) return;
+		unregistered = true;
 		try {
 			await apiFetch(`${base}/api/agent/register/${encodeURIComponent(agentId)}`, {
 				method: "DELETE",
@@ -204,47 +220,74 @@ async function awaitReview(args: string[]): Promise<number> {
 		}
 	};
 
-	const deadline = Date.now() + totalBudgetMs;
-	while (Date.now() < deadline) {
-		const remaining = Math.max(1, deadline - Date.now());
-		const pollMs = Math.min(25000, remaining);
-		let res: Response;
-		try {
-			res = await apiFetch(
-				`${base}/api/review/await?timeoutMs=${pollMs}&sinceRound=${sinceRound}`,
-				{ signal: AbortSignal.timeout(Math.min(30000, remaining)) },
-			);
-		} catch (err: any) {
-			if (err?.name === "TimeoutError") continue;
-			console.error(
-				`Failed to reach diffing server: ${connectionErrorMessage(err)}`,
-			);
-			await unregister();
-			return EXIT_NO_SERVER;
-		}
-		if (!res.ok) {
-			console.error(`Failed to await review: HTTP ${res.status}`);
-			await unregister();
-			return 1;
-		}
-		const result = await res.json();
-		if (result.status === "released") {
-			process.stdout.write(result.payload.commentXml + "\n");
-			console.error(`DIFFING_REVIEW_ROUND=${result.payload.round}`);
-			await unregister();
-			return EXIT_OK;
-		}
-		sinceRound = result.round ?? sinceRound;
-	}
+	let interrupted = false;
+	const onSignal = (signal: NodeJS.Signals) => {
+		if (interrupted) return;
+		interrupted = true;
+		void unregister().finally(() => {
+			process.exit(signal === "SIGINT" ? 130 : 143);
+		});
+	};
+	process.once("SIGINT", onSignal);
+	process.once("SIGTERM", onSignal);
 
-	console.error("DIFFING_AWAIT_TIMEOUT");
-	console.error(CLI_AWAIT_REVIEW_TIMEOUT_HINT);
-	await unregister();
-	return EXIT_AWAIT_TIMEOUT;
+	try {
+		// Default waits for the next review round so a second await does not replay
+		// the already-handled round. Pass --replay-last to inspect round - 1, or
+		// --since to resume from a specific round.
+		let sinceRound = Number(requestedSince ?? 0);
+		if (requestedSince === undefined) {
+			const statusRes = await tryApiFetch(`${base}/api/review/status`);
+			if (statusRes?.ok) {
+				const status = (await statusRes.json()) as { round?: number };
+				const rawRound = Number(status.round ?? 0);
+				const round = Number.isFinite(rawRound) ? rawRound : 0;
+				sinceRound = values["replay-last"] ? Math.max(0, round - 1) : round;
+			}
+		}
+
+		const deadline = Date.now() + totalBudgetMs;
+		while (!interrupted && Date.now() < deadline) {
+			const remaining = Math.max(1, deadline - Date.now());
+			const pollMs = Math.min(25000, remaining);
+			let res: Response;
+			try {
+				res = await apiFetch(
+					`${base}/api/review/await?timeoutMs=${pollMs}&sinceRound=${sinceRound}`,
+					{ signal: AbortSignal.timeout(Math.min(30000, remaining)) },
+				);
+			} catch (err: any) {
+				if (err?.name === "TimeoutError") continue;
+				console.error(
+					`Failed to reach diffing server: ${connectionErrorMessage(err)}`,
+				);
+				return EXIT_NO_SERVER;
+			}
+			if (!res.ok) {
+				console.error(`Failed to await review: HTTP ${res.status}`);
+				return 1;
+			}
+			const result = await res.json();
+			if (result.status === "released") {
+				process.stdout.write(result.payload.commentXml + "\n");
+				console.error(`DIFFING_REVIEW_ROUND=${result.payload.round}`);
+				return EXIT_OK;
+			}
+			sinceRound = result.round ?? sinceRound;
+		}
+
+		console.error("DIFFING_AWAIT_TIMEOUT");
+		console.error(CLI_AWAIT_REVIEW_TIMEOUT_HINT);
+		return EXIT_AWAIT_TIMEOUT;
+	} finally {
+		process.removeListener("SIGINT", onSignal);
+		process.removeListener("SIGTERM", onSignal);
+		await unregister();
+	}
 }
 
 async function reply(args: string[]): Promise<number> {
-	const { values, positionals } = parseArgs({
+	const parsedArgs = parseCliArgs({
 		args,
 		options: {
 			body: { type: "string", short: "b" },
@@ -252,6 +295,8 @@ async function reply(args: string[]): Promise<number> {
 		},
 		allowPositionals: true,
 	});
+	if (!parsedArgs) return EXIT_USAGE;
+	const { values, positionals } = parsedArgs;
 	const commentId = positionals[0];
 	if (!commentId) {
 		console.error(
@@ -298,11 +343,13 @@ async function reply(args: string[]): Promise<number> {
 }
 
 async function resolve(args: string[]): Promise<number> {
-	const { positionals } = parseArgs({
+	const parsedArgs = parseCliArgs({
 		args,
 		allowPositionals: true,
 		options: {},
 	});
+	if (!parsedArgs) return EXIT_USAGE;
+	const { positionals } = parsedArgs;
 	const commentId = positionals[0];
 	if (!commentId) {
 		console.error("Usage: diffing resolve <commentId>");
@@ -327,11 +374,13 @@ async function resolve(args: string[]): Promise<number> {
 }
 
 async function unresolve(args: string[]): Promise<number> {
-	const { positionals } = parseArgs({
+	const parsedArgs = parseCliArgs({
 		args,
 		allowPositionals: true,
 		options: {},
 	});
+	if (!parsedArgs) return EXIT_USAGE;
+	const { positionals } = parsedArgs;
 	const commentId = positionals[0];
 	if (!commentId) {
 		console.error("Usage: diffing unresolve <commentId>");
@@ -356,11 +405,13 @@ async function unresolve(args: string[]): Promise<number> {
 }
 
 async function commentEdit(args: string[]): Promise<number> {
-	const { values, positionals } = parseArgs({
+	const parsedArgs = parseCliArgs({
 		args,
 		options: { body: { type: "string", short: "b" } },
 		allowPositionals: true,
 	});
+	if (!parsedArgs) return EXIT_USAGE;
+	const { values, positionals } = parsedArgs;
 	const commentId = positionals[0];
 	if (!commentId) {
 		console.error("Usage: diffing comment edit <commentId> --body <text>");
@@ -399,11 +450,13 @@ async function commentEdit(args: string[]): Promise<number> {
 }
 
 async function commentDelete(args: string[]): Promise<number> {
-	const { positionals } = parseArgs({
+	const parsedArgs = parseCliArgs({
 		args,
 		allowPositionals: true,
 		options: {},
 	});
+	if (!parsedArgs) return EXIT_USAGE;
+	const { positionals } = parsedArgs;
 	const commentId = positionals[0];
 	if (!commentId) {
 		console.error("Usage: diffing comment delete <commentId>");
@@ -453,7 +506,7 @@ async function url(): Promise<number> {
 }
 
 async function comments(args: string[]): Promise<number> {
-	const { values } = parseArgs({
+	const parsedArgs = parseCliArgs({
 		args,
 		options: {
 			open: { type: "boolean" },
@@ -462,6 +515,8 @@ async function comments(args: string[]): Promise<number> {
 		},
 		allowPositionals: false,
 	});
+	if (!parsedArgs) return EXIT_USAGE;
+	const { values } = parsedArgs;
 	const res = await tryApiFetch(commentUrl());
 	if (!res) return EXIT_NO_SERVER;
 	if (!res.ok) {
@@ -586,7 +641,7 @@ async function pollPlanDecision(
 }
 
 async function planSubmit(args: string[]): Promise<number> {
-	const { values, positionals } = parseArgs({
+	const parsedArgs = parseCliArgs({
 		args,
 		options: {
 			title: { type: "string" },
@@ -601,6 +656,8 @@ async function planSubmit(args: string[]): Promise<number> {
 		},
 		allowPositionals: true,
 	});
+	if (!parsedArgs) return EXIT_USAGE;
+	const { values, positionals } = parsedArgs;
 
 	const file = positionals[0];
 	let body: string;
@@ -700,11 +757,13 @@ async function planSubmit(args: string[]): Promise<number> {
 }
 
 async function planAwait(args: string[]): Promise<number> {
-	const { values } = parseArgs({
+	const parsedArgs = parseCliArgs({
 		args,
 		options: { timeout: { type: "string", short: "t" } },
 		allowPositionals: false,
 	});
+	if (!parsedArgs) return EXIT_USAGE;
+	const { values } = parsedArgs;
 	const timeoutSeconds = parseTimeoutSeconds(
 		values.timeout as string | undefined,
 	);
@@ -713,11 +772,13 @@ async function planAwait(args: string[]): Promise<number> {
 }
 
 async function planList(args: string[]): Promise<number> {
-	const { values } = parseArgs({
+	const parsedArgs = parseCliArgs({
 		args,
 		options: { json: { type: "boolean" } },
 		allowPositionals: false,
 	});
+	if (!parsedArgs) return EXIT_USAGE;
+	const { values } = parsedArgs;
 	const res = await tryApiFetch(`${baseUrl()}/api/plans`);
 	if (!res) return EXIT_NO_SERVER;
 	if (!res.ok) {
@@ -743,11 +804,13 @@ async function planList(args: string[]): Promise<number> {
 }
 
 async function planShow(args: string[]): Promise<number> {
-	const { values, positionals } = parseArgs({
+	const parsedArgs = parseCliArgs({
 		args,
 		options: { json: { type: "boolean" }, version: { type: "string" } },
 		allowPositionals: true,
 	});
+	if (!parsedArgs) return EXIT_USAGE;
+	const { values, positionals } = parsedArgs;
 	const base = baseUrl();
 	let planId = positionals[0];
 	if (!planId) {
@@ -804,11 +867,13 @@ async function planShow(args: string[]): Promise<number> {
 }
 
 async function planVersions(args: string[]): Promise<number> {
-	const { values, positionals } = parseArgs({
+	const parsedArgs = parseCliArgs({
 		args,
 		options: { json: { type: "boolean" } },
 		allowPositionals: true,
 	});
+	if (!parsedArgs) return EXIT_USAGE;
+	const { values, positionals } = parsedArgs;
 	const base = baseUrl();
 	const planId = positionals[0];
 	if (!planId) {
@@ -860,7 +925,7 @@ async function findCommentPlan(
 }
 
 async function planReply(args: string[]): Promise<number> {
-	const { values, positionals } = parseArgs({
+	const parsedArgs = parseCliArgs({
 		args,
 		options: {
 			body: { type: "string", short: "b" },
@@ -868,6 +933,8 @@ async function planReply(args: string[]): Promise<number> {
 		},
 		allowPositionals: true,
 	});
+	if (!parsedArgs) return EXIT_USAGE;
+	const { values, positionals } = parsedArgs;
 	const commentId = positionals[0];
 	if (!commentId) {
 		console.error(
@@ -915,11 +982,13 @@ async function planReply(args: string[]): Promise<number> {
 }
 
 async function planResolve(args: string[]): Promise<number> {
-	const { positionals } = parseArgs({
+	const parsedArgs = parseCliArgs({
 		args,
 		allowPositionals: true,
 		options: {},
 	});
+	if (!parsedArgs) return EXIT_USAGE;
+	const { positionals } = parsedArgs;
 	const commentId = positionals[0];
 	if (!commentId) {
 		console.error("Usage: diffing plan resolve <commentId>");
@@ -1528,7 +1597,7 @@ Add --pretty for indented JSON. Compact JSON is the token-efficient default.`);
 }
 
 async function progress(args: string[]): Promise<number> {
-	const { values, positionals } = parseArgs({
+	const parsedArgs = parseCliArgs({
 		args,
 		options: {
 			message: { type: "string", short: "m" },
@@ -1539,6 +1608,8 @@ async function progress(args: string[]): Promise<number> {
 		},
 		allowPositionals: true,
 	});
+	if (!parsedArgs) return EXIT_USAGE;
+	const { values, positionals } = parsedArgs;
 	const message = (values.message as string | undefined) || positionals[0] || "";
 	if (!message) {
 		console.error(
@@ -1573,8 +1644,17 @@ const CLI_MOCKUP_SUBMIT_PARK_HINT =
 async function pollMockupDecision(
 	base: string,
 	timeoutMs: number,
-	sinceRound = 0,
+	seedSince?: number,
 ): Promise<number> {
+	let sinceRound = seedSince ?? 0;
+	if (seedSince === undefined) {
+		const statusRes = await tryApiFetch(`${base}/api/mockup-review/status`);
+		if (statusRes?.ok) {
+			const status = (await statusRes.json()) as { round?: number };
+			const rawRound = Number(status.round ?? 0);
+			sinceRound = Number.isFinite(rawRound) ? rawRound : 0;
+		}
+	}
 	const deadline = Date.now() + timeoutMs;
 	while (Date.now() < deadline) {
 		const remaining = Math.max(deadline - Date.now(), 0);
@@ -1702,7 +1782,7 @@ function printMockupHints(payload: unknown): void {
 }
 
 async function mockupSubmit(args: string[]): Promise<number> {
-	const { values, positionals } = parseArgs({
+	const parsedArgs = parseCliArgs({
 		args,
 		options: {
 			title: { type: "string" },
@@ -1718,6 +1798,8 @@ async function mockupSubmit(args: string[]): Promise<number> {
 		},
 		allowPositionals: true,
 	});
+	if (!parsedArgs) return EXIT_USAGE;
+	const { values, positionals } = parsedArgs;
 	const localPaths = [
 		...(positionals[0] && positionals[0] !== "-" ? [positionals[0]] : []),
 		...(values.screen ?? [])
@@ -1793,24 +1875,44 @@ async function mockupSubmit(args: string[]): Promise<number> {
 }
 
 async function mockupAwait(args: string[]): Promise<number> {
-	const { values } = parseArgs({
+	const parsedArgs = parseCliArgs({
 		args,
-		options: { timeout: { type: "string", short: "t" } },
+		options: {
+			timeout: { type: "string", short: "t" },
+			since: { type: "string" },
+		},
 		allowPositionals: false,
 	});
+	if (!parsedArgs) return EXIT_USAGE;
+	const { values } = parsedArgs;
 	const timeoutSeconds = parseTimeoutSeconds(
 		values.timeout as string | undefined,
 	);
 	if (timeoutSeconds === null) return EXIT_USAGE;
-	return pollMockupDecision(baseUrl(), timeoutSeconds * 1000);
+	const requestedSince = values.since;
+	if (
+		requestedSince !== undefined &&
+		(!/^\d+$/.test(requestedSince) ||
+			!Number.isSafeInteger(Number(requestedSince)))
+	) {
+		console.error("--since must be a non-negative safe integer mockup round.");
+		return EXIT_USAGE;
+	}
+	return pollMockupDecision(
+		baseUrl(),
+		timeoutSeconds * 1000,
+		requestedSince === undefined ? undefined : Number(requestedSince),
+	);
 }
 
 async function mockupList(args: string[]): Promise<number> {
-	const { values } = parseArgs({
+	const parsedArgs = parseCliArgs({
 		args,
 		options: { json: { type: "boolean" } },
 		allowPositionals: false,
 	});
+	if (!parsedArgs) return EXIT_USAGE;
+	const { values } = parsedArgs;
 	const res = await tryApiFetch(`${baseUrl()}/api/mockups`);
 	if (!res) return EXIT_NO_SERVER;
 	if (!res.ok) {
@@ -1836,11 +1938,13 @@ async function mockupList(args: string[]): Promise<number> {
 }
 
 async function mockupShow(args: string[]): Promise<number> {
-	const { values, positionals } = parseArgs({
+	const parsedArgs = parseCliArgs({
 		args,
 		options: { json: { type: "boolean" }, version: { type: "string" } },
 		allowPositionals: true,
 	});
+	if (!parsedArgs) return EXIT_USAGE;
+	const { values, positionals } = parsedArgs;
 	const base = baseUrl();
 	let mockupId = positionals[0];
 	if (!mockupId) {
@@ -1884,11 +1988,13 @@ async function mockupShow(args: string[]): Promise<number> {
 }
 
 async function mockupVersions(args: string[]): Promise<number> {
-	const { values, positionals } = parseArgs({
+	const parsedArgs = parseCliArgs({
 		args,
 		options: { json: { type: "boolean" } },
 		allowPositionals: true,
 	});
+	if (!parsedArgs) return EXIT_USAGE;
+	const { values, positionals } = parsedArgs;
 	const id = positionals[0];
 	if (!id) {
 		console.error("Usage: diffing mockup versions <id>");
@@ -1916,7 +2022,7 @@ async function mockupVersions(args: string[]): Promise<number> {
 }
 
 async function mockupReply(args: string[]): Promise<number> {
-	const { values, positionals } = parseArgs({
+	const parsedArgs = parseCliArgs({
 		args,
 		options: {
 			body: { type: "string", short: "b" },
@@ -1924,6 +2030,8 @@ async function mockupReply(args: string[]): Promise<number> {
 		},
 		allowPositionals: true,
 	});
+	if (!parsedArgs) return EXIT_USAGE;
+	const { values, positionals } = parsedArgs;
 	const commentId = positionals[0];
 	if (!commentId) {
 		console.error('Usage: diffing mockup reply <comment-id> --body "..."');
@@ -1962,7 +2070,9 @@ async function mockupReply(args: string[]): Promise<number> {
 }
 
 async function mockupResolve(args: string[]): Promise<number> {
-	const { positionals } = parseArgs({ args, allowPositionals: true });
+	const parsedArgs = parseCliArgs({ args, allowPositionals: true });
+	if (!parsedArgs) return EXIT_USAGE;
+	const { positionals } = parsedArgs;
 	const commentId = positionals[0];
 	if (!commentId) {
 		console.error("Usage: diffing mockup resolve <comment-id>");
@@ -2011,7 +2121,9 @@ async function findMockupForCommentId(
 }
 
 async function mockupUnresolve(args: string[]): Promise<number> {
-	const { positionals } = parseArgs({ args, allowPositionals: true });
+	const parsedArgs = parseCliArgs({ args, allowPositionals: true });
+	if (!parsedArgs) return EXIT_USAGE;
+	const { positionals } = parsedArgs;
 	const commentId = positionals[0];
 	if (!commentId) {
 		console.error("Usage: diffing mockup unresolve <comment-id>");
@@ -2036,11 +2148,13 @@ async function mockupUnresolve(args: string[]): Promise<number> {
 }
 
 async function mockupApplySuggestion(args: string[]): Promise<number> {
-	const { values, positionals } = parseArgs({
+	const parsedArgs = parseCliArgs({
 		args,
 		options: { "expected-version": { type: "string" } },
 		allowPositionals: true,
 	});
+	if (!parsedArgs) return EXIT_USAGE;
+	const { values, positionals } = parsedArgs;
 	const commentId = positionals[0];
 	if (!commentId) {
 		console.error(
@@ -2098,7 +2212,7 @@ async function mockupOpErrorMessage(res: Response): Promise<string> {
 }
 
 async function mockupInspect(args: string[]): Promise<number> {
-	const { values, positionals } = parseArgs({
+	const parsedArgs = parseCliArgs({
 		args,
 		options: {
 			status: { type: "string" },
@@ -2113,6 +2227,8 @@ async function mockupInspect(args: string[]): Promise<number> {
 		},
 		allowPositionals: true,
 	});
+	if (!parsedArgs) return EXIT_USAGE;
+	const { values, positionals } = parsedArgs;
 	const [view, mockupArg, ...extra] = positionals;
 	if (
 		!view ||
@@ -2184,7 +2300,7 @@ context: none = metadata only; anchor = + locator fields (default); source = + c
 }
 
 async function mockupScreenCmd(args: string[]): Promise<number> {
-	const { values, positionals } = parseArgs({
+	const parsedArgs = parseCliArgs({
 		args,
 		options: {
 			file: { type: "string" },
@@ -2196,6 +2312,8 @@ async function mockupScreenCmd(args: string[]): Promise<number> {
 		},
 		allowPositionals: true,
 	});
+	if (!parsedArgs) return EXIT_USAGE;
+	const { values, positionals } = parsedArgs;
 	const [action, mockupId, screenId, ...extra] = positionals;
 	if (
 		!action ||
@@ -2354,7 +2472,7 @@ One-screen revision. Version bumps on success; an --expected-version guard abort
 }
 
 async function mockupThreadsCmd(args: string[]): Promise<number> {
-	const { values, positionals } = parseArgs({
+	const parsedArgs = parseCliArgs({
 		args,
 		options: {
 			body: { type: "string", short: "b" },
@@ -2363,6 +2481,8 @@ async function mockupThreadsCmd(args: string[]): Promise<number> {
 		},
 		allowPositionals: true,
 	});
+	if (!parsedArgs) return EXIT_USAGE;
+	const { values, positionals } = parsedArgs;
 	const [action, commentId, replyId, ...extra] = positionals;
 	const valid =
 		typeof action === "string" &&
@@ -2474,11 +2594,13 @@ Atomic thread ops — each call is validated before apply through the batch endp
 }
 
 async function mockupHandoff(args: string[]): Promise<number> {
-	const { values, positionals } = parseArgs({
+	const parsedArgs = parseCliArgs({
 		args,
 		options: { json: { type: "boolean" } },
 		allowPositionals: true,
 	});
+	if (!parsedArgs) return EXIT_USAGE;
+	const { values, positionals } = parsedArgs;
 	const base = baseUrl();
 	let id = positionals[0];
 	if (!id) {
@@ -2585,7 +2707,7 @@ authoring mockups. Extract is a draft; publish is a human action.
 `);
 		return EXIT_OK;
 	}
-	const { values, positionals } = parseArgs({
+	const parsedArgs = parseCliArgs({
 		args: rest,
 		options: {
 			json: { type: "boolean" },
@@ -2595,6 +2717,8 @@ authoring mockups. Extract is a draft; publish is a human action.
 		},
 		allowPositionals: true,
 	});
+	if (!parsedArgs) return EXIT_USAGE;
+	const { values, positionals } = parsedArgs;
 	const id = positionals[0] || "default";
 	const base = baseUrl();
 	if (action === "list") {
